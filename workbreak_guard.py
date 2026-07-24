@@ -137,7 +137,7 @@ class Settings:
     show_clock_last_minutes: int = 5
     clock_enabled: bool = True
     indicator_label_enabled: bool = True
-    markdown_include_task_times: bool = False
+    markdown_include_task_times: bool = True
     clock_opacity_low: float = 0.22
     clock_opacity_high: float = 0.72
     launch_minimized: bool = True
@@ -159,8 +159,8 @@ class Settings:
     slack_call_detection_interval_seconds: int = 2
     slack_call_end_retention_seconds: int = 60
     slack_call_default_project: str = "Expomeeting"
-    slack_call_default_activity: str = "Chiamata Slack"
-    manual_call_default_activity: str = "Chiamata"
+    slack_call_default_activity: str = "Call Slack"
+    manual_call_default_activity: str = "Call"
     slack_call_ask_description: bool = True
     slack_call_detect_caller_name: bool = True
     slack_call_caller_notification_retention_seconds: int = 180
@@ -272,11 +272,15 @@ class Settings:
             self.slack_call_default_project or "Expomeeting"
         ).strip() or "Expomeeting"
         self.slack_call_default_activity = str(
-            self.slack_call_default_activity or "Chiamata Slack"
-        ).strip() or "Chiamata Slack"
+            self.slack_call_default_activity or "Call Slack"
+        ).strip() or "Call Slack"
+        if self.slack_call_default_activity.casefold() == "chiamata slack":
+            self.slack_call_default_activity = "Call Slack"
         self.manual_call_default_activity = str(
-            self.manual_call_default_activity or "Chiamata"
-        ).strip() or "Chiamata"
+            self.manual_call_default_activity or "Call"
+        ).strip() or "Call"
+        if self.manual_call_default_activity.casefold() == "chiamata":
+            self.manual_call_default_activity = "Call"
         self.slack_call_ask_description = bool(self.slack_call_ask_description)
         self.slack_call_detect_caller_name = bool(
             self.slack_call_detect_caller_name
@@ -873,9 +877,134 @@ class ChoiceAlertWindow(Gtk.Window):
         return False
 
 
+class CallStartWindow(Gtk.Window):
+    """Avvio Call non modale con progetto modificabile."""
+
+    def __init__(
+        self,
+        app: "WorkBreakApp",
+        manual_mode: bool,
+        caller_name: str,
+        default_project: str,
+    ):
+        title = "Avvia modalità Call" if manual_mode else "Avvia timer Call Slack"
+        super().__init__(title=title)
+        self.app = app
+        self.manual_mode = bool(manual_mode)
+        self.caller_name = " ".join(str(caller_name or "").split())
+        self.default_project = str(default_project or "").strip()
+        self.set_default_size(650, 330)
+        self.set_position(Gtk.WindowPosition.CENTER_ALWAYS)
+        self.set_keep_above(True)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        outer.set_border_width(24)
+        outer.get_style_context().add_class("wb-card")
+        self.add(outer)
+
+        heading = Gtk.Label(
+            label=(
+                "Avvia modalità Call manuale"
+                if self.manual_mode
+                else (
+                    f"Call Slack con {self.caller_name}"
+                    if self.caller_name
+                    else "Call Slack rilevata"
+                )
+            )
+        )
+        heading.get_style_context().add_class("wb-title")
+        heading.set_line_wrap(True)
+        heading.set_justify(Gtk.Justification.CENTER)
+        outer.pack_start(heading, False, False, 0)
+
+        explanation = Gtk.Label(
+            label=(
+                "Scegli o modifica il progetto prima di avviare il conteggio. "
+                "Al termine della Call verrà ripristinata automaticamente "
+                "l’attività precedente."
+            )
+        )
+        explanation.get_style_context().add_class("wb-body")
+        explanation.set_line_wrap(True)
+        explanation.set_justify(Gtk.Justification.CENTER)
+        outer.pack_start(explanation, False, False, 0)
+
+        project_label = Gtk.Label(label="Nome progetto")
+        project_label.set_xalign(0)
+        outer.pack_start(project_label, False, False, 0)
+
+        self.project_combo = Gtk.ComboBoxText.new_with_entry()
+        suggestions = app._project_suggestions()
+        for project in suggestions:
+            self.project_combo.append_text(project)
+        project_entry = self.project_combo.get_child()
+        if isinstance(project_entry, Gtk.Entry):
+            project_entry.set_text(self.default_project)
+            project_entry.set_placeholder_text("Scrivi o cerca un progetto")
+            completion_model = Gtk.ListStore(str)
+            for project in suggestions:
+                completion_model.append([project])
+            completion = Gtk.EntryCompletion()
+            completion.set_model(completion_model)
+            completion.set_text_column(0)
+            completion.set_match_func(ActivityPromptWindow._project_match)
+            project_entry.set_completion(completion)
+            project_entry.connect("activate", lambda *_: self._start())
+        outer.pack_start(self.project_combo, False, False, 0)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        buttons.set_homogeneous(True)
+        outer.pack_start(buttons, False, False, 0)
+
+        cancel = Gtk.Button(
+            label="Annulla" if self.manual_mode else "Ignora questa Call"
+        )
+        cancel.connect("clicked", lambda *_: self._cancel())
+        buttons.pack_start(cancel, True, True, 0)
+
+        start = Gtk.Button(label="Avvia Call")
+        start.get_style_context().add_class("suggested-action")
+        start.connect("clicked", lambda *_: self._start())
+        buttons.pack_start(start, True, True, 0)
+
+        self.connect("delete-event", self._on_delete)
+        self.show_all()
+        place_on_active_monitor(self, 650, 330)
+        self.present()
+        if isinstance(project_entry, Gtk.Entry):
+            project_entry.grab_focus()
+            project_entry.set_position(-1)
+
+    def _project(self) -> str:
+        child = self.project_combo.get_child()
+        if isinstance(child, Gtk.Entry):
+            return child.get_text().strip()
+        return self.default_project
+
+    def _start(self) -> None:
+        project = self._project() or self.default_project or "Senza progetto"
+        self.destroy()
+        self.app._start_slack_call_tracking(
+            manual_mode=self.manual_mode,
+            project=project,
+        )
+
+    def _cancel(self) -> None:
+        self.destroy()
+        self.app._cancel_call_start_prompt(self.manual_mode)
+
+    def _on_delete(self, *_args) -> bool:
+        self._cancel()
+        return True
+
+
 class SlackCallDescriptionWindow(Gtk.Window):
     def __init__(self, app: "WorkBreakApp", call_info: dict):
-        super().__init__(title="Descrizione chiamata")
+        super().__init__(title="Descrizione Call")
         self.app = app
         self.call_info = call_info
         self.set_default_size(660, 390)
@@ -901,7 +1030,7 @@ class SlackCallDescriptionWindow(Gtk.Window):
         caller_name = str(call_info.get("caller_name", "")).strip()
         info = Gtk.Label(
             label=(
-                f"Chiamata registrata per {format_hhmmss(seconds)}"
+                f"Call registrata per {format_hhmmss(seconds)}"
                 + (f" con {caller_name}" if caller_name else "")
                 + (f" nel progetto {project}." if project else ".")
                 + " La descrizione verrà usata come nome dell’attività."
@@ -1326,7 +1455,7 @@ class ActivityPromptWindow(Gtk.Window):
 
     @staticmethod
     def _display_activity(project: str, activity: str) -> str:
-        return f"{project} — {activity}" if project else activity
+        return f"{project or 'Senza progetto'} - {activity or 'Tempo non classificato'}"
 
     @staticmethod
     def _project_match(_completion: Gtk.EntryCompletion, key: str, tree_iter: Gtk.TreeIter, data=None) -> bool:
@@ -1502,9 +1631,7 @@ class TransferTimeDialog(Gtk.Dialog):
         source_project = str(source.get("project", "")).strip()
         source_activity = str(source.get("activity", "")).strip()
         source_text = (
-            f"{source_project} — {source_activity}"
-            if source_project
-            else source_activity
+            f"{source_project or 'Senza progetto'} - {source_activity or 'Tempo non classificato'}"
         )
         source_label = Gtk.Label(label="Task di origine")
         source_label.set_xalign(0)
@@ -1521,7 +1648,7 @@ class TransferTimeDialog(Gtk.Dialog):
         for index, target in enumerate(targets):
             project = str(target.get("project", "")).strip()
             activity = str(target.get("activity", "")).strip()
-            label = f"{project} — {activity}" if project else activity
+            label = f"{project or 'Senza progetto'} - {activity or 'Tempo non classificato'}"
             self.target_combo.append(str(index), label)
         if targets:
             self.target_combo.set_active(0)
@@ -1589,11 +1716,13 @@ class MarkdownPreviewWindow(Gtk.Window):
         self.markdown_text = markdown_text
         if parent is not None:
             self.set_transient_for(parent)
-            self.set_modal(True)
             self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
         else:
-            self.set_modal(False)
             self.set_position(Gtk.WindowPosition.CENTER)
+        # È una finestra consultabile a lungo, non un dialogo bloccante. Un grab
+        # modale lasciato attivo dietro ad altri popup rendeva apparentemente
+        # congelate tutte le finestre dell’applicazione.
+        self.set_modal(False)
         self.set_default_size(720, 560)
         self.set_border_width(16)
 
@@ -1837,8 +1966,8 @@ class DayChartView(Gtk.ScrolledWindow):
             ("Pause totali", self._duration(self.app, break_seconds), "Tutto il tempo trascorso in pausa"),
             ("Pausa abbuonata", self._duration(self.app, credited_break_seconds), "Quota conteggiata nell’obiettivo"),
             ("Pausa da recuperare", self._duration(self.app, recoverable_break_seconds), "Parte non conteggiata come lavoro"),
-            ("Straordinario oltre fascia", self._duration(self.app, overtime_seconds), "Lavoro confermato dopo l’orario"),
-            ("EXTRA totale del giorno", self._duration(self.app, total_extra_seconds), "Festivi, ferie o limite settimanale"),
+            ("Lavoro oltre fascia", self._duration(self.app, overtime_seconds), "Dato informativo: non viene sommato separatamente agli EXTRA"),
+            ("EXTRA totale del giorno", self._duration(self.app, total_extra_seconds), "Oltre obiettivo giornaliero o lavoro in giorno festivo/non lavorativo"),
             ("Saldo iniziale", self._signed_duration(balance_before_seconds), "Credito o debito prima della giornata"),
             ("Saldo dopo la giornata", self._signed_duration(balance_after_seconds), "Valore aggiornato con i dati correnti"),
         ]
@@ -1892,13 +2021,13 @@ class DayChartView(Gtk.ScrolledWindow):
             for item in rows:
                 seconds = max(0, int(item.get("work_seconds", 0)))
                 activity = str(item.get("text", "")).strip() or "Tempo non classificato"
-                project = str(item.get("project", "")).strip() or "Senza progetto"
+                project = str(item.get("project", "")).strip()
                 activities_box.pack_start(
                     self._bar_row(
-                        activity,
+                        self.app._activity_display_name(project, activity),
                         self._duration(self.app, seconds),
                         seconds / max_activity_seconds,
-                        project,
+                        "Nome progetto - Descrizione lavoro",
                     ),
                     False,
                     False,
@@ -1923,11 +2052,13 @@ class DaySummaryWindow(Gtk.Window):
         self.day = day
         if parent is not None:
             self.set_transient_for(parent)
-            self.set_modal(True)
             self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
         else:
-            self.set_modal(False)
             self.set_position(Gtk.WindowPosition.CENTER)
+        # È una finestra consultabile a lungo, non un dialogo bloccante. Un grab
+        # modale lasciato attivo dietro ad altri popup rendeva apparentemente
+        # congelate tutte le finestre dell’applicazione.
+        self.set_modal(False)
         self.set_default_size(860, 680)
         self.set_border_width(14)
 
@@ -2100,15 +2231,15 @@ class ActivitySummaryWindow(Gtk.Window):
         self.totals_label.set_selectable(True)
         outer.pack_start(self.totals_label, False, False, 0)
 
-        # project, activity, formatted duration, seconds, editable, unclassified
-        self.store = Gtk.ListStore(str, str, str, int, bool, bool)
+        # display name, project, activity, formatted duration, seconds, editable, unclassified
+        self.store = Gtk.ListStore(str, str, str, str, int, bool, bool)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.connect("row-activated", lambda *_: self._edit_selected())
-        for title, column_index in (("Progetto", 0), ("Attività", 1), ("Tempo impiegato", 2)):
+        for title, column_index in (("Lavoro", 0), ("Orari", 3)):
             renderer = Gtk.CellRendererText()
             column = Gtk.TreeViewColumn(title, renderer, text=column_index)
             column.set_resizable(True)
-            column.set_expand(column_index == 1)
+            column.set_expand(column_index == 0)
             self.tree.append_column(column)
 
         scroll = Gtk.ScrolledWindow()
@@ -2212,13 +2343,12 @@ class ActivitySummaryWindow(Gtk.Window):
         model, tree_iter = self.tree.get_selection().get_selected()
         if tree_iter is None:
             return None
-        project = str(model[tree_iter][0])
         return {
-            "project": "" if project == "—" else project,
-            "activity": str(model[tree_iter][1]),
-            "seconds": int(model[tree_iter][3]),
-            "editable": bool(model[tree_iter][4]),
-            "unclassified": bool(model[tree_iter][5]),
+            "project": str(model[tree_iter][1]),
+            "activity": str(model[tree_iter][2]),
+            "seconds": int(model[tree_iter][4]),
+            "editable": bool(model[tree_iter][5]),
+            "unclassified": bool(model[tree_iter][6]),
         }
 
     def _message(self, title: str, message: str, message_type=Gtk.MessageType.INFO) -> None:
@@ -2475,19 +2605,16 @@ class ActivitySummaryWindow(Gtk.Window):
         balance_after = format_signed_hours_minutes(balance_after_seconds)
         day_overtime = self.app._format_effective_minutes(stats.get("overtime_seconds", 0))
         special_extra_seconds = self.app.special_day_extra_seconds(self.selected_day)
-        weekly_day_extra_seconds = self.app.weekly_extra_for_day_seconds(self.selected_day)
-        total_day_extra_seconds = special_extra_seconds + weekly_day_extra_seconds
+        regular_day_extra_seconds = self.app.regular_day_extra_seconds(self.selected_day)
+        total_day_extra_seconds = self.app.total_extra_for_day_seconds(self.selected_day)
         special_extra = self.app._format_effective_minutes(special_extra_seconds)
-        weekly_day_extra = self.app._format_effective_minutes(weekly_day_extra_seconds)
+        regular_day_extra = self.app._format_effective_minutes(regular_day_extra_seconds)
         total_day_extra = self.app._format_effective_minutes(total_day_extra_seconds)
         week_counted = self.app._format_effective_minutes(
             self.app.regular_week_counted_seconds(self.selected_day)
         )
         week_target = self.app._format_effective_minutes(
             self.app._weekly_target_seconds_for(self.selected_day)
-        )
-        week_extra = self.app._format_effective_minutes(
-            self.app.weekly_extra_seconds(self.selected_day)
         )
         month_overtime = self.app._format_effective_minutes(
             self.app.month_overtime_seconds(self.selected_day.year, self.selected_day.month)
@@ -2497,6 +2624,9 @@ class ActivitySummaryWindow(Gtk.Window):
         )
         month_special_extra = self.app._format_effective_minutes(
             self.app.month_special_extra_seconds(self.selected_day.year, self.selected_day.month)
+        )
+        month_regular_extra = self.app._format_effective_minutes(
+            self.app.month_regular_extra_seconds(self.selected_day.year, self.selected_day.month)
         )
         month_closed_balance_extra = self.app._format_effective_minutes(
             self.app.closed_balance_extra_seconds(self.selected_day.year, self.selected_day.month)
@@ -2532,17 +2662,18 @@ class ActivitySummaryWindow(Gtk.Window):
 
         self.totals_label.set_text(
             f"Lavoro effettivo: {work}    •    Pause effettive: {pause}    •    "
-            f"Straordinario oltre fascia: {day_overtime}\n"
+            f"Lavoro oltre fascia: {day_overtime} (solo informativo)\n"
             f"{objective_line}\n"
-            f"Settimana ordinaria: {week_counted} / {week_target}    •    "
-            f"EXTRA oltre limite settimanale: {week_extra}    •    EXTRA attribuito al giorno: {weekly_day_extra}\n"
+            f"Settimana ordinaria: {week_counted} / {week_target}\n"
+            f"EXTRA oltre obiettivo giornaliero: {regular_day_extra}    •    "
+            f"EXTRA festivo/non lavorativo: {special_extra}\n"
             f"EXTRA totale del giorno: {total_day_extra}    •    EXTRA {current_month_label}: {month_extra}    •    "
-            f"di cui festivi/ferie: {month_special_extra}\n"
-            f"Straordinario oltre fascia {current_month_label}: {month_overtime}    •    "
-            f"EXTRA del mese precedente ({previous_month_label}): {previous_extra}    •    "
-            f"Straordinario oltre fascia precedente: {previous_overtime}\n"
+            f"di cui oltre obiettivo: {month_regular_extra}    •    di cui festivi/ferie: {month_special_extra}\n"
+            f"Lavoro oltre fascia {current_month_label}: {month_overtime} (solo informativo)    •    "
+            f"EXTRA mese precedente ({previous_month_label}, solo confronto): {previous_extra}    •    "
+            f"Lavoro oltre fascia precedente: {previous_overtime}\n"
             f"Saldo ore attivo: {format_signed_hours_minutes(self.app.active_time_balance_seconds())}    •    "
-            f"EXTRA da saldo chiuso nel mese: {month_closed_balance_extra}    •    "
+            f"Credito saldo chiuso: {month_closed_balance_extra} (non sommato agli EXTRA)    •    "
             f"Prossima/prevista chiusura: {closure_date.strftime('%d/%m/%Y')}"
         )
         self.store.clear()
@@ -2551,10 +2682,13 @@ class ActivitySummaryWindow(Gtk.Window):
             seconds = int(item.get("work_seconds", 0))
             unclassified = bool(item.get("unclassified", False))
             editable = bool(str(item.get("text", "")).strip()) or unclassified
+            project = str(item.get("project", ""))
+            activity = str(item.get("text", "")) or "Tempo non classificato"
             self.store.append(
                 [
-                    str(item.get("project", "")) or "—",
-                    str(item.get("text", "")) or "Tempo non classificato",
+                    self.app._activity_display_name(project, activity),
+                    project,
+                    activity,
                     self.app._format_effective_minutes(seconds),
                     seconds,
                     editable,
@@ -3361,7 +3495,7 @@ class SettingsWindow(Gtk.Window):
         )
         action_buttons.attach(self.google_backup_restore, 1, 1, 1, 1)
 
-        slack_frame = Gtk.Frame(label="Modalità chiamate e rilevamento Slack")
+        slack_frame = Gtk.Frame(label="Modalità Call e rilevamento Slack")
         slack_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         slack_box.set_border_width(10)
         slack_frame.add(slack_box)
@@ -3371,10 +3505,10 @@ class SettingsWindow(Gtk.Window):
             label=(
                 "Il rilevamento controlla il flusso microfono di Slack tramite "
                 "PipeWire/PulseAudio. La richiesta appare dopo l'accettazione "
-                "della chiamata, non durante lo squillo. Il nome del chiamante "
+                "della Call, non durante lo squillo. Il nome del partecipante "
                 "viene correlato dalla notifica desktop, quando Slack lo espone. "
                 "Dal menu dell’icona puoi inoltre avviare e terminare una "
-                "modalità chiamata manuale per telefono, Meet o altre occasioni."
+                "modalità Call manuale per telefono, Meet o altre occasioni."
             )
         )
         slack_help.set_xalign(0)
@@ -3382,7 +3516,7 @@ class SettingsWindow(Gtk.Window):
         slack_box.pack_start(slack_help, False, False, 0)
 
         self.slack_call_tracking_enabled = Gtk.CheckButton(
-            label="Rileva le chiamate Slack e proponi il timer dedicato"
+            label="Rileva le Call Slack e proponi il timer dedicato"
         )
         self.slack_call_tracking_enabled.set_active(
             self.edit_settings.slack_call_tracking_enabled
@@ -3429,7 +3563,7 @@ class SettingsWindow(Gtk.Window):
             self.slack_call_default_activity
         )
         slack_row = self._labeled(
-            slack_grid, slack_row, "Nome attività chiamata manuale",
+            slack_grid, slack_row, "Nome attività Call manuale",
             self.manual_call_default_activity
         )
         slack_row = self._labeled(
@@ -3602,9 +3736,10 @@ class SettingsWindow(Gtk.Window):
         row = self._labeled(grid, row, "↻ Calendario e giornate EXTRA", holidays_box)
 
         self.markdown_include_task_times = Gtk.CheckButton(
-            label="Mostra il tempo impiegato per ogni task nel Markdown"
+            label="Mostra sempre gli orari dei lavori nei riepiloghi"
         )
-        self.markdown_include_task_times.set_active(self.edit_settings.markdown_include_task_times)
+        self.markdown_include_task_times.set_active(True)
+        self.markdown_include_task_times.set_sensitive(False)
         grid.attach(self.markdown_include_task_times, 0, row, 2, 1)
         row += 1
 
@@ -3848,10 +3983,10 @@ class SettingsWindow(Gtk.Window):
             self.slack_call_default_project.get_text().strip() or "Expomeeting"
         )
         pending.slack_call_default_activity = (
-            self.slack_call_default_activity.get_text().strip() or "Chiamata Slack"
+            self.slack_call_default_activity.get_text().strip() or "Call Slack"
         )
         pending.manual_call_default_activity = (
-            self.manual_call_default_activity.get_text().strip() or "Chiamata"
+            self.manual_call_default_activity.get_text().strip() or "Call"
         )
         pending.slack_call_ask_description = (
             self.slack_call_ask_description.get_active()
@@ -3957,7 +4092,15 @@ class ControlWindow(Gtk.Window):
         self.finish_day_btn = Gtk.Button(label="Termina giornata")
         self.finish_day_btn.connect("clicked", lambda *_: app.request_finish_day_early())
         manual_actions.pack_start(self.finish_day_btn, True, True, 0)
+
+        self.overtime_stop_btn = Gtk.Button(label="")
+        self.overtime_stop_btn.connect(
+            "clicked", lambda *_: app.confirm_overtime_stop_now()
+        )
+        self.overtime_stop_btn.set_no_show_all(True)
+        box.pack_start(self.overtime_stop_btn, False, False, 0)
         self.show_all()
+        self.overtime_stop_btn.hide()
 
     def _on_delete(self, *_args) -> bool:
         self.hide()
@@ -3992,6 +4135,9 @@ class ControlWindow(Gtk.Window):
         self.manual_pause_btn.set_sensitive(
             enabled and self.app.current_session is not None and not self.app.day_suspended
         )
+        overtime_flow_active = bool(
+            self.app.in_overtime or self.app.waiting_session_end
+        )
         self.finish_day_btn.set_sensitive(
             enabled
             and self.app.current_session is not None
@@ -3999,7 +4145,16 @@ class ControlWindow(Gtk.Window):
             and not self.app.waiting_session_start
             and not self.app.waiting_daily_close_choice
             and not self.app.in_midday_recovery
+            and not overtime_flow_active
         )
+        if enabled and overtime_flow_active:
+            self.overtime_stop_btn.set_label(
+                self.app.overtime_stop_action_label()
+            )
+            self.overtime_stop_btn.set_sensitive(True)
+            self.overtime_stop_btn.show()
+        else:
+            self.overtime_stop_btn.hide()
 
 
 class WorkBreakApp:
@@ -4054,6 +4209,20 @@ class WorkBreakApp:
         self.current_project = ""
         self.stats_save_counter = 0
         self.runtime_save_counter = 0
+        # I campi di persistenza devono esistere prima delle migrazioni dello
+        # storico, perché una riparazione all’avvio può salvare immediatamente.
+        self._activity_save_idle_id = 0
+        self._activity_save_pid = 0  # compatibilità diagnostica: non viene più usato os.fork()
+        self._activity_save_pending = False
+        self._activity_save_generation = 0
+        self._activity_generation_file = CONFIG_DIR / "activity-log.generation"
+        self._activity_save_lock = threading.Lock()
+        self._activity_save_busy = False
+        self._activity_save_pending_payload: Optional[tuple[int, object]] = None
+        self._runtime_write_lock = threading.Lock()
+        self._runtime_write_generation = 0
+        self._runtime_write_busy = False
+        self._runtime_write_pending: Optional[tuple[int, dict]] = None
         self.activity_log = self._load_activity_log()
         self._repair_orphaned_call_activities()
         self._finalize_unclosed_past_days()
@@ -4095,7 +4264,7 @@ class WorkBreakApp:
         self._gtk_thread_id = threading.get_ident()
         self._message_dialogs: list[Gtk.MessageDialog] = []
         self._next_balance_maintenance_monotonic = 0.0
-        self._activity_save_idle_id = 0
+        self._next_stale_grab_check_monotonic = 0.0
         self._cached_daily_progress_day: Optional[dt.date] = None
         self._cached_daily_progress_text = ""
         self._next_daily_progress_refresh_monotonic = 0.0
@@ -4109,7 +4278,7 @@ class WorkBreakApp:
         self._backup_attempted_targets: set[str] = set()
         self._backup_next_check_monotonic = 0.0
 
-        self.slack_call_prompt_window: Optional[ChoiceAlertWindow] = None
+        self.slack_call_prompt_window: Optional[Gtk.Window] = None
         self.slack_call_description_windows: list[SlackCallDescriptionWindow] = []
         self.slack_call_tracking_active = False
         self.slack_call_manual_mode = False
@@ -4190,8 +4359,39 @@ class WorkBreakApp:
         GLib.idle_add(self.request_activity_prompt)
 
     def _ui_heartbeat(self) -> bool:
-        self._ui_heartbeat_monotonic = time.monotonic()
+        now_mono = time.monotonic()
+        self._ui_heartbeat_monotonic = now_mono
+        if now_mono >= self._next_stale_grab_check_monotonic:
+            self._next_stale_grab_check_monotonic = now_mono + 2.0
+            self._release_stale_gtk_grab()
         return not self._ui_watchdog_stop.is_set()
+
+    @staticmethod
+    def _release_stale_gtk_grab() -> None:
+        """Rimuove esclusivamente grab GTK appartenenti a widget ormai nascosti.
+
+        Un dialogo distrutto, spostato dietro ad altre finestre o chiuso mentre
+        arrivava una callback asincrona poteva lasciare il grab globale attivo.
+        In quel caso le finestre restavano visibili ma non ricevevano più input.
+        """
+        try:
+            widget = Gtk.grab_get_current()
+        except Exception:
+            return
+        if widget is None:
+            return
+        try:
+            top = widget.get_toplevel()
+            visible = bool(widget.get_visible())
+            mapped = bool(widget.get_mapped())
+            if isinstance(top, Gtk.Window):
+                visible = visible and bool(top.get_visible())
+                mapped = mapped and bool(top.get_mapped())
+            if visible and mapped:
+                return
+            Gtk.grab_remove(widget)
+        except Exception:
+            pass
 
     def _ui_watchdog_worker(self) -> None:
         """Registra lo stack del thread GTK quando il main loop resta fermo.
@@ -4224,6 +4424,8 @@ class WorkBreakApp:
                         "backup_busy=" + str(self._backup_busy)
                         + " slack_detection_busy=" + str(self._slack_detection_busy)
                         + " slack_call_active=" + str(self.slack_call_tracking_active)
+                        + " runtime_write_busy=" + str(self._runtime_write_busy)
+                        + " activity_save_pid=" + str(self._activity_save_pid)
                         + "\n"
                     )
                     handle.write(stack)
@@ -4297,7 +4499,7 @@ class WorkBreakApp:
             if manual_mode
             else self.settings.slack_call_default_activity
         ).strip()
-        base = base or ("Chiamata" if manual_mode else "Chiamata Slack")
+        base = base or ("Call" if manual_mode else "Call Slack")
         caller_name = " ".join(str(caller_name or "").split())
         if caller_name and not manual_mode:
             base = f"{base} con {caller_name}"
@@ -4797,125 +4999,124 @@ class WorkBreakApp:
         ).casefold()
 
     def _detect_slack_microphone_stream(self) -> tuple[bool, str]:
-        pactl = shutil.which("pactl")
-        if pactl:
-            try:
-                result = subprocess.run(
-                    [pactl, "-f", "json", "list", "source-outputs"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2.0,
-                    check=False,
-                    env=self._clean_subprocess_env(),
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    payload = json.loads(result.stdout)
-                    if isinstance(payload, list):
-                        for item in payload:
-                            if not isinstance(item, dict):
-                                continue
-                            props = item.get("properties", {})
-                            text = self._slack_props_text(props)
-                            if "slack" in text:
-                                name = (
-                                    str(props.get("application.name", ""))
-                                    or str(props.get("application.process.binary", ""))
-                                    or "Slack"
-                                )
-                                return True, f"pactl: {name}"
-                    # pactl ha risposto correttamente: l'assenza di un flusso
-                    # Slack è un risultato definitivo. Non eseguire anche
-                    # pw-dump a ogni controllo: il dump dell'intero grafo
-                    # PipeWire può essere molto grande e la decodifica JSON
-                    # ripetuta ogni pochi secondi sottraeva il GIL al main loop
-                    # GTK, congelando tutte le finestre.
-                    return (
-                        False,
-                        "pactl disponibile: nessun flusso microfono Slack",
-                    )
-                else:
-                    pactl_error = "pactl: output non leggibile"
-            except Exception as exc:
-                pactl_error = str(exc)
-        else:
-            pactl_error = "pactl non installato"
+        """Rileva Slack senza decodificare JSON nel processo GTK.
 
-        pw_dump = shutil.which("pw-dump")
-        if pw_dump:
-            # Il grafo PipeWire può contenere molti megabyte. La decodifica e
-            # json.loads vengono eseguiti in un processo Python separato, non
-            # nel processo GTK: anche sui sistemi senza pactl il fallback non
-            # può più trattenere il GIL dell'interfaccia.
-            helper = r"""
+        Anche se il controllo parte da un thread, ``json.loads`` trattiene il
+        GIL. Su grafi PulseAudio/PipeWire grandi questo bastava a fermare tutte
+        le finestre. L’intera scansione viene quindi eseguita in un interprete
+        separato e qui rientra soltanto una riga di risultato.
+        """
+        pactl = shutil.which("pactl") or ""
+        pw_dump = shutil.which("pw-dump") or ""
+        helper = r"""
 import json
 import subprocess
 import sys
 
-pw_dump = sys.argv[1]
-result = subprocess.run(
-    [pw_dump],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
-    timeout=2.5,
-    check=False,
-)
-if result.returncode != 0 or not result.stdout.strip():
-    raise SystemExit(3)
-payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
-for item in payload if isinstance(payload, list) else []:
-    if not isinstance(item, dict):
-        continue
-    info = item.get("info", {})
-    props = info.get("props", {}) if isinstance(info, dict) else {}
-    if not isinstance(props, dict):
-        continue
-    media_class = str(props.get("media.class", "")).casefold()
-    text = " ".join(f"{key}={value}" for key, value in props.items()).casefold()
-    if "slack" not in text:
-        continue
-    if not any(token in media_class for token in (
-        "stream/input/audio", "audio/source", "input"
-    )):
-        continue
-    name = str(props.get("application.name", "") or props.get("node.name", "") or "Slack")
-    print("1\t" + name.replace("\n", " "))
-    raise SystemExit(0)
-print("0")
-"""
-            python = (
-                "/usr/bin/python3"
-                if Path("/usr/bin/python3").exists()
-                else sys.executable
-            )
-            try:
-                result = subprocess.run(
-                    [python, "-I", "-c", helper, pw_dump],
-                    capture_output=True,
-                    text=True,
-                    timeout=4.0,
-                    check=False,
-                    env=self._clean_subprocess_env(),
-                )
-                output = (result.stdout or "").strip()
-                if result.returncode == 0 and output.startswith("1\t"):
-                    return True, f"pw-dump: {output.split(chr(9), 1)[1] or 'Slack'}"
-                if result.returncode == 0 and output == "0":
-                    return (
-                        False,
-                        "pw-dump disponibile: nessun flusso microfono Slack",
-                    )
-                detail = (result.stderr or output or "output non leggibile").strip()
-                raise RuntimeError(detail)
-            except Exception as exc:
-                return (
-                    False,
-                    "Rilevamento non riuscito: "
-                    f"pactl ({pactl_error}); pw-dump ({exc})",
-                )
-        return (
-            False,
-            f"{pactl_error}; pw-dump non installato",
+pactl, pw_dump = sys.argv[1:3]
+errors = []
+
+if pactl:
+    try:
+        result = subprocess.run(
+            [pactl, "-f", "json", "list", "source-outputs"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=2.0,
+            check=False,
         )
+        if result.returncode == 0 and result.stdout.strip():
+            payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
+            for item in payload if isinstance(payload, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                props = item.get("properties", {})
+                if not isinstance(props, dict):
+                    continue
+                text = " ".join(f"{key}={value}" for key, value in props.items()).casefold()
+                if "slack" in text:
+                    name = str(
+                        props.get("application.name", "")
+                        or props.get("application.process.binary", "")
+                        or "Slack"
+                    ).replace("\n", " ")
+                    print("1\tpactl: " + name)
+                    raise SystemExit(0)
+            print("0\tpactl disponibile: nessun flusso microfono Slack")
+            raise SystemExit(0)
+        errors.append("pactl: output non leggibile")
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        errors.append("pactl: " + str(exc))
+else:
+    errors.append("pactl non installato")
+
+if pw_dump:
+    try:
+        result = subprocess.run(
+            [pw_dump],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=2.5,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
+            for item in payload if isinstance(payload, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                info = item.get("info", {})
+                props = info.get("props", {}) if isinstance(info, dict) else {}
+                if not isinstance(props, dict):
+                    continue
+                media_class = str(props.get("media.class", "")).casefold()
+                text = " ".join(f"{key}={value}" for key, value in props.items()).casefold()
+                if "slack" not in text:
+                    continue
+                if not any(token in media_class for token in (
+                    "stream/input/audio", "audio/source", "input"
+                )):
+                    continue
+                name = str(
+                    props.get("application.name", "")
+                    or props.get("node.name", "")
+                    or "Slack"
+                ).replace("\n", " ")
+                print("1\tpw-dump: " + name)
+                raise SystemExit(0)
+            print("0\tpw-dump disponibile: nessun flusso microfono Slack")
+            raise SystemExit(0)
+        errors.append("pw-dump: output non leggibile")
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        errors.append("pw-dump: " + str(exc))
+else:
+    errors.append("pw-dump non installato")
+
+print("0\tRilevamento non riuscito: " + "; ".join(errors))
+"""
+        python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable
+        try:
+            result = subprocess.run(
+                [python, "-I", "-c", helper, pactl, pw_dump],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5.0,
+                check=False,
+                env=self._clean_subprocess_env(),
+            )
+            output = (result.stdout or "").strip().splitlines()
+            line = output[-1] if output else ""
+            if "\t" in line:
+                state, detail = line.split("\t", 1)
+                return state == "1", detail.strip()
+            detail = (result.stderr or line or "output non leggibile").strip()
+            return False, f"Rilevamento non riuscito: {detail}"
+        except Exception as exc:
+            return False, f"Rilevamento non riuscito: {exc}"
 
     def _schedule_slack_call_detection(self) -> bool:
         if not self.settings.slack_call_tracking_enabled:
@@ -5016,39 +5217,26 @@ print("0")
         ):
             self.slack_call_prompt_window.present()
             return
-        project = self.settings.slack_call_default_project
         caller_name = self._pending_slack_caller_name()
-        caller_text = (
-            f" da “{caller_name}”" if caller_name else ""
+        default_project = (
+            self.settings.slack_call_default_project.strip()
+            or self.current_project.strip()
+            or "Expomeeting"
         )
-        self.slack_call_prompt_window = ChoiceAlertWindow(
-            f"Chiamata Slack{caller_text} accettata",
-            (
-                "Slack ha iniziato a usare il microfono. Vuoi conteggiare "
-                + (
-                    f"la chiamata con “{caller_name}” "
-                    if caller_name
-                    else "questa chiamata "
-                )
-                + "come attività separata nel progetto "
-                f"“{project}”? Al termine tornerai automaticamente "
-                "all’attività precedente."
-            ),
-            [
-                (
-                    "Avvia timer chiamata",
-                    self._start_slack_call_tracking,
-                ),
-                (
-                    "Ignora questa chiamata",
-                    self._decline_slack_call_tracking,
-                ),
-            ],
+        self.slack_call_prompt_window = CallStartWindow(
+            self,
+            manual_mode=False,
+            caller_name=caller_name,
+            default_project=default_project,
         )
 
-    def _decline_slack_call_tracking(self) -> None:
+    def _cancel_call_start_prompt(self, manual_mode: bool) -> None:
         self.slack_call_prompt_window = None
-        self.slack_call_prompted_for_presence = True
+        if not manual_mode:
+            self.slack_call_prompted_for_presence = True
+
+    def _decline_slack_call_tracking(self) -> None:
+        self._cancel_call_start_prompt(False)
 
     def _cancel_post_call_pause_timeout(self) -> None:
         timeout_id = int(getattr(self, "call_pause_prompt_timeout_id", 0) or 0)
@@ -5201,10 +5389,10 @@ print("0")
             self.stop_window.present()
             return
         self.stop_window = ChoiceAlertWindow(
-            "Pausa rimandata dalla chiamata",
+            "Pausa rimandata dalla Call",
             (
                 f"La pausa è scaduta da {format_hhmmss(overdue)}. "
-                "La chiamata è tempo di lavoro: non sostituisce, non salta e "
+                "La Call è tempo di lavoro: non sostituisce, non salta e "
                 "non azzera la pausa. Puoi iniziarla a partire da questo momento."
             ),
             [
@@ -5221,16 +5409,26 @@ print("0")
     def _start_manual_call_tracking(self) -> None:
         if self.slack_call_tracking_active:
             return
-        if self.slack_call_prompt_window:
-            try:
-                self.slack_call_prompt_window.destroy()
-            except Exception:
-                pass
-            self.slack_call_prompt_window = None
-        self._start_slack_call_tracking(manual_mode=True)
+        if (
+            self.slack_call_prompt_window
+            and self.slack_call_prompt_window.get_visible()
+        ):
+            self.slack_call_prompt_window.present()
+            return
+        default_project = (
+            self.current_project.strip()
+            or self.settings.slack_call_default_project.strip()
+            or "Expomeeting"
+        )
+        self.slack_call_prompt_window = CallStartWindow(
+            self,
+            manual_mode=True,
+            caller_name="",
+            default_project=default_project,
+        )
 
     def _start_slack_call_tracking(
-        self, manual_mode: bool = False
+        self, manual_mode: bool = False, project: str = ""
     ) -> None:
         self.slack_call_prompt_window = None
         if self.slack_call_tracking_active:
@@ -5245,10 +5443,14 @@ print("0")
         self.slack_call_temp_activity = (
             f"__wbg_slack_call_{self.slack_call_id}__"
         )
+        selected_project = str(project or "").strip()
         self.slack_call_project = (
-            self.settings.slack_call_default_project.strip()
+            selected_project
+            or (self.current_project.strip() if self.slack_call_manual_mode else "")
+            or self.settings.slack_call_default_project.strip()
             or "Expomeeting"
         )
+        self._remember_project(self.slack_call_project)
         self.slack_call_caller_name = (
             ""
             if self.slack_call_manual_mode
@@ -5500,13 +5702,13 @@ print("0")
 
         def show_result(detected: bool, detail: str) -> bool:
             if detected:
-                title = "Chiamata Slack rilevata"
+                title = "Call Slack rilevata"
                 message = (
                     "Il flusso microfono di Slack è attivo. "
                     + detail
                 )
             else:
-                title = "Nessuna chiamata Slack rilevata"
+                title = "Nessuna Call Slack rilevata"
                 message = detail
             caller_name = self._pending_slack_caller_name()
             if caller_name:
@@ -5514,7 +5716,7 @@ print("0")
             elif self.settings.slack_call_detect_caller_name:
                 notification_detail = (
                     self.slack_call_last_notification_detail
-                    or "nessuna notifica di chiamata Slack acquisita"
+                    or "nessuna notifica di Call Slack acquisita"
                 )
                 message += (
                     "\nNome chiamante non disponibile. Dettaglio notifiche: "
@@ -5573,9 +5775,9 @@ print("0")
         if self.slack_call_tracking_active:
             stop_call = Gtk.MenuItem(
                 label=(
-                    "Termina modalità chiamata"
+                    "Termina modalità Call"
                     if self.slack_call_manual_mode
-                    else "Termina timer chiamata Slack adesso"
+                    else "Termina timer Call Slack adesso"
                 )
             )
             stop_call.connect(
@@ -5584,7 +5786,7 @@ print("0")
             menu.append(stop_call)
         else:
             start_call = Gtk.MenuItem(
-                label="Avvia modalità chiamata manuale"
+                label="Avvia modalità Call manuale"
             )
             start_call.connect(
                 "activate", lambda *_: self._start_manual_call_tracking()
@@ -5615,12 +5817,21 @@ print("0")
             pause_item.connect("activate", lambda *_: self.request_manual_pause())
         menu.append(pause_item)
 
+        overtime_flow_active = bool(self.in_overtime or self.waiting_session_end)
+        if overtime_flow_active:
+            overtime_stop = Gtk.MenuItem(label=self.overtime_stop_action_label())
+            overtime_stop.connect(
+                "activate", lambda *_: self.confirm_overtime_stop_now()
+            )
+            menu.append(overtime_stop)
+
         if (
             self.current_session is not None
             and not self.day_suspended
             and not self.waiting_session_start
             and not self.waiting_daily_close_choice
             and not self.in_midday_recovery
+            and not overtime_flow_active
         ):
             finish_day = Gtk.MenuItem(label="Termina la giornata adesso")
             finish_day.connect("activate", lambda *_: self.request_finish_day_early())
@@ -5912,11 +6123,12 @@ print("0")
                 safe_parent = None
         dialog = Gtk.MessageDialog(
             transient_for=safe_parent,
-            flags=Gtk.DialogFlags.MODAL if safe_parent else Gtk.DialogFlags.DESTROY_WITH_PARENT,
+            flags=Gtk.DialogFlags.DESTROY_WITH_PARENT,
             message_type=(Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO),
             buttons=Gtk.ButtonsType.OK,
             text=title,
         )
+        dialog.set_modal(False)
         dialog.format_secondary_text(message)
         self._message_dialogs.append(dialog)
 
@@ -6241,8 +6453,9 @@ print("0")
             raise ValueError(f"JSON non valido in {path.name}: {exc}") from exc
 
     def _build_backup_payload(self, backup_type: str) -> dict:
-        self._save_activity_log()
-        self._save_runtime_state(force=True)
+        # Il backup gira in un worker: non serializzare qui il dizionario vivo,
+        # perché json.dumps trattiene il GIL e può congelare GTK. I file vengono
+        # aggiornati periodicamente in modo atomico e sono sempre leggibili.
         return {
             "backup_format": "workbreak-guard-portable-json",
             "schema_version": 1,
@@ -7751,6 +7964,19 @@ except BaseException as exc:
             ],
         )
 
+    def overtime_stop_action_label(self) -> str:
+        if self.current_session == "morning":
+            return "Sto per andare adesso in pausa"
+        return "Confermo che ho terminato la giornata"
+
+    def confirm_overtime_stop_now(self) -> None:
+        """Conclude il lavoro oltre orario con l'azione specifica della fascia."""
+        if self.current_session is None or not (
+            self.in_overtime or self.waiting_session_end
+        ):
+            return
+        self._finish_session_end(explicit=True)
+
     def _finish_day_early(self) -> None:
         if self.current_session is None:
             return
@@ -7977,13 +8203,91 @@ except BaseException as exc:
             "project": self.current_project,
         }
 
+    @staticmethod
+    def _write_json_atomic_file(
+        path: Path,
+        payload: object,
+        *,
+        compact: bool = True,
+        suffix: str = ".tmp",
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + suffix)
+        text = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":") if compact else None,
+            indent=None if compact else 2,
+        )
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+
     def _clear_runtime_state(self) -> None:
         self.runtime_save_counter = 0
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
         try:
-            if RUNTIME_STATE_FILE.exists():
-                RUNTIME_STATE_FILE.unlink()
+            RUNTIME_STATE_FILE.unlink(missing_ok=True)
         except Exception:
             pass
+
+    def _runtime_write_worker(self, generation: int, payload: dict) -> None:
+        temp = RUNTIME_STATE_FILE.with_name(
+            RUNTIME_STATE_FILE.name
+            + f".tmp.{os.getpid()}.{threading.get_ident()}.{generation}"
+        )
+        try:
+            RUNTIME_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            text = json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            temp.write_text(text, encoding="utf-8")
+            with self._runtime_write_lock:
+                current = generation == self._runtime_write_generation
+            if current:
+                temp.replace(RUNTIME_STATE_FILE)
+        except Exception:
+            pass
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            GLib.idle_add(self._finish_runtime_write_worker, generation)
+
+    def _finish_runtime_write_worker(self, generation: int) -> bool:
+        pending: Optional[tuple[int, dict]] = None
+        with self._runtime_write_lock:
+            self._runtime_write_busy = False
+            pending = self._runtime_write_pending
+            self._runtime_write_pending = None
+            if pending is not None:
+                self._runtime_write_busy = True
+        if pending is not None:
+            next_generation, next_payload = pending
+            threading.Thread(
+                target=self._runtime_write_worker,
+                args=(next_generation, next_payload),
+                daemon=True,
+                name="wbg-runtime-save",
+            ).start()
+        return False
+
+    def _queue_runtime_state_write(self, generation: int, payload: dict) -> None:
+        with self._runtime_write_lock:
+            if self._runtime_write_busy:
+                self._runtime_write_pending = (generation, payload)
+                return
+            self._runtime_write_busy = True
+        threading.Thread(
+            target=self._runtime_write_worker,
+            args=(generation, payload),
+            daemon=True,
+            name="wbg-runtime-save",
+        ).start()
 
     def _save_runtime_state(self, force: bool = False) -> None:
         if getattr(self, "_restored_data_pending_restart", False):
@@ -7997,17 +8301,31 @@ except BaseException as exc:
         if payload is None:
             self._clear_runtime_state()
             return
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = RUNTIME_STATE_FILE.with_suffix(".tmp")
-        try:
-            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(RUNTIME_STATE_FILE)
-        except Exception:
+
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            generation = self._runtime_write_generation
+        # Anche le azioni esplicite vengono accodate: un disco lento, GVFS o una
+        # home cifrata non devono mai bloccare il thread GTK e congelare le finestre.
+        self._queue_runtime_state_write(generation, payload)
+
+    def _save_runtime_state_sync_for_exit(self) -> None:
+        payload = self._runtime_state_payload()
+        if payload is None:
             try:
-                if tmp.exists():
-                    tmp.unlink()
+                RUNTIME_STATE_FILE.unlink(missing_ok=True)
             except Exception:
                 pass
+            return
+        try:
+            self._write_json_atomic_file(
+                RUNTIME_STATE_FILE,
+                payload,
+                compact=True,
+                suffix=f".tmp.{os.getpid()}.exit",
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def _safe_runtime_seconds(value: object, maximum: int = 86400) -> int:
@@ -8625,6 +8943,7 @@ except BaseException as exc:
         self._play_timer_end_sound()
         self._show_session_end_prompt()
         self._save_runtime_state(force=True)
+        self.update_indicator_menu()
         self._update_ui()
 
     def _show_session_end_prompt(self, restoring: bool = False) -> None:
@@ -8636,7 +8955,7 @@ except BaseException as exc:
 
         morning = self.current_session == "morning"
         period = "mattutino" if morning else "pomeridiano"
-        stop_label = "Sono andato in pausa" if morning else "Ho terminato"
+        stop_label = self.overtime_stop_action_label()
         reminder_minutes = self.settings.overtime_reminder_minutes
         if self.end_prompt_is_reminder:
             title = "Stai ancora lavorando?"
@@ -8675,6 +8994,7 @@ except BaseException as exc:
         self.end_prompt_is_reminder = False
         self.overtime_reminder_remaining = self.settings.overtime_reminder_minutes * 60
         self._save_runtime_state(force=True)
+        self.update_indicator_menu()
         self._update_ui()
 
     def _finish_session_end(self, explicit: bool) -> None:
@@ -8707,6 +9027,7 @@ except BaseException as exc:
         self.end_prompt_is_reminder = False
         self.overtime_reminder_remaining = 0
         self._save_activity_log()
+        self.update_indicator_menu()
 
         if session == "morning":
             self._start_midday_recovery(session_day, break_elapsed_before_countdown)
@@ -9538,6 +9859,7 @@ except BaseException as exc:
             stats.setdefault("special_workday_label", "")
             stats.setdefault("activities", [])
             stats.setdefault("activity_totals", [])
+            stats.setdefault("unclassified_extra_seconds", 0)
             stats.setdefault("time_transfers", [])
             stats.setdefault("summary_shown", False)
             stats.setdefault("day_closed", False)
@@ -9565,6 +9887,7 @@ except BaseException as exc:
                     item.setdefault("project", "")
                     item.setdefault("text", "")
                     item.setdefault("work_seconds", 0)
+                    item.setdefault("extra_seconds", 0)
                     item.setdefault("last_used", "")
                     project = str(item.get("project", "")).strip()
                     if project:
@@ -9586,26 +9909,129 @@ except BaseException as exc:
             )
         return raw
 
-    def _save_activity_log(self) -> None:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    def _prune_activity_log_for_save(self) -> None:
         days = self.activity_log.setdefault("days", {})
-        # Conserva due anni di attività e progetti: memoria utile per molti mesi senza crescita illimitata.
+        # Conserva due anni di attività e progetti: memoria utile per molti mesi
+        # senza crescita illimitata.
         for key in sorted(days)[:-730]:
             days.pop(key, None)
         for stats in days.values():
             if isinstance(stats, dict) and isinstance(stats.get("activities"), list):
                 stats["activities"] = stats["activities"][-500:]
-        tmp = ACTIVITY_LOG_FILE.with_suffix(".tmp")
+
+    def _write_activity_generation(self, generation: int) -> None:
         try:
-            tmp.write_text(json.dumps(self.activity_log, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(ACTIVITY_LOG_FILE)
-            self.stats_save_counter = 0
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            temp = self._activity_generation_file.with_name(
+                self._activity_generation_file.name + ".tmp"
+            )
+            temp.write_text(str(generation), encoding="utf-8")
+            temp.replace(self._activity_generation_file)
         except Exception:
+            pass
+
+    def _activity_log_save_worker(self, generation: int, payload: object) -> None:
+        temp = ACTIVITY_LOG_FILE.with_name(
+            ACTIVITY_LOG_FILE.name
+            + f".tmp.{os.getpid()}.{threading.get_ident()}.{generation}"
+        )
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            text = json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            temp.write_text(text, encoding="utf-8")
             try:
-                if tmp.exists():
-                    tmp.unlink()
+                current_generation = int(
+                    self._activity_generation_file.read_text(
+                        encoding="utf-8"
+                    ).strip()
+                )
+            except Exception:
+                current_generation = generation
+            if current_generation == generation:
+                temp.replace(ACTIVITY_LOG_FILE)
+        except Exception:
+            pass
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
             except Exception:
                 pass
+            GLib.idle_add(self._finish_activity_log_save_worker, generation)
+
+    def _finish_activity_log_save_worker(self, generation: int) -> bool:
+        pending: Optional[tuple[int, object]] = None
+        with self._activity_save_lock:
+            self._activity_save_busy = False
+            self._activity_save_pid = 0
+            pending = self._activity_save_pending_payload
+            self._activity_save_pending_payload = None
+            self._activity_save_pending = False
+            if pending is not None:
+                self._activity_save_busy = True
+                self._activity_save_pid = -1
+        if pending is not None:
+            next_generation, next_payload = pending
+            threading.Thread(
+                target=self._activity_log_save_worker,
+                args=(next_generation, next_payload),
+                daemon=True,
+                name="wbg-activity-save",
+            ).start()
+        return False
+
+    def _activity_log_snapshot(self) -> object:
+        self._prune_activity_log_for_save()
+        # Il worker serializza fuori dal thread GTK. La struttura viene mutata
+        # soltanto dal main loop; se cambia durante la serializzazione, il save
+        # successivo accodato sostituisce comunque questo snapshot.
+        return self.activity_log
+
+    def _start_activity_log_save_process(self) -> None:
+        # os.fork() in un processo GTK già multithread può restare bloccato negli
+        # handler at-fork di GLib/Python. Era la causa più probabile dei freeze
+        # irreversibili che comparivano dopo alcuni cicli di salvataggio.
+        self.stats_save_counter = 0
+        self._activity_save_generation += 1
+        generation = self._activity_save_generation
+        self._write_activity_generation(generation)
+        payload = self._activity_log_snapshot()
+        with self._activity_save_lock:
+            if self._activity_save_busy:
+                self._activity_save_pending = True
+                self._activity_save_pending_payload = (generation, payload)
+                return
+            self._activity_save_busy = True
+            self._activity_save_pid = -1
+        threading.Thread(
+            target=self._activity_log_save_worker,
+            args=(generation, payload),
+            daemon=True,
+            name="wbg-activity-save",
+        ).start()
+
+    def _save_activity_log(self) -> None:
+        """Accoda il salvataggio senza bloccare il thread grafico."""
+        self._start_activity_log_save_process()
+
+    def _save_activity_log_sync_for_exit(self) -> None:
+        self._prune_activity_log_for_save()
+        self._activity_save_generation += 1
+        generation = self._activity_save_generation
+        self._write_activity_generation(generation)
+        try:
+            self._write_json_atomic_file(
+                ACTIVITY_LOG_FILE,
+                self.activity_log,
+                compact=True,
+                suffix=f".tmp.{os.getpid()}.exit",
+            )
+            self.stats_save_counter = 0
+        except Exception:
+            pass
 
     def _stats_for(self, day: dt.date) -> dict:
         days = self.activity_log.setdefault("days", {})
@@ -9639,6 +10065,7 @@ except BaseException as exc:
         stats.setdefault("special_workday_label", "")
         stats.setdefault("activities", [])
         stats.setdefault("activity_totals", [])
+        stats.setdefault("unclassified_extra_seconds", 0)
         stats.setdefault("time_transfers", [])
         stats.setdefault("summary_shown", False)
         stats.setdefault("day_closed", False)
@@ -9964,18 +10391,24 @@ except BaseException as exc:
         return total
 
     def weekly_extra_seconds(self, day: dt.date) -> int:
-        total = self.regular_week_counted_seconds(day)
-        return max(0, total - self._weekly_target_seconds_for(day))
+        """Compatibilità: somma degli EXTRA giornalieri maturati nella settimana."""
+        start = self._week_start(day)
+        return sum(
+            self.total_extra_for_day_seconds(start + dt.timedelta(days=offset))
+            for offset in range(7)
+        )
 
     def weekly_extra_for_day_seconds(self, day: dt.date) -> int:
-        start = self._week_start(day)
-        if day <= start:
-            before = 0
-        else:
-            before = self.regular_week_counted_seconds(day, day - dt.timedelta(days=1))
-        through = self.regular_week_counted_seconds(day, day)
-        target = self._weekly_target_seconds_for(day)
-        return max(0, through - target) - max(0, before - target)
+        """Compatibilità: l'EXTRA non nasce più dal superamento settimanale."""
+        return self.regular_day_extra_seconds(day)
+
+    def regular_day_extra_seconds(self, day: dt.date) -> int:
+        """Lavoro effettivo oltre l'obiettivo della singola giornata ordinaria."""
+        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        if self._is_special_workday(day, stats) or not self.day_has_regular_target(day):
+            return 0
+        work = max(0, int(stats.get("work_seconds", 0)))
+        return max(0, work - self._daily_target_seconds_for(day))
 
     def special_day_extra_seconds(self, day: dt.date) -> int:
         stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
@@ -9984,7 +10417,7 @@ except BaseException as exc:
         return max(0, int(stats.get("work_seconds", 0)))
 
     def total_extra_for_day_seconds(self, day: dt.date) -> int:
-        return self.special_day_extra_seconds(day) + self.weekly_extra_for_day_seconds(day)
+        return self.special_day_extra_seconds(day) + self.regular_day_extra_seconds(day)
 
     def month_extra_seconds(self, year: int, month: int) -> int:
         total = 0
@@ -10008,7 +10441,7 @@ except BaseException as exc:
                 total += self.special_day_extra_seconds(day)
         return total
 
-    def month_weekly_extra_seconds(self, year: int, month: int) -> int:
+    def month_regular_extra_seconds(self, year: int, month: int) -> int:
         total = 0
         for day_key in self.activity_log.get("days", {}):
             try:
@@ -10016,8 +10449,48 @@ except BaseException as exc:
             except Exception:
                 continue
             if day.year == year and day.month == month:
-                total += self.weekly_extra_for_day_seconds(day)
+                total += self.regular_day_extra_seconds(day)
         return total
+
+    def month_weekly_extra_seconds(self, year: int, month: int) -> int:
+        """Compatibilità: totale mensile degli EXTRA oltre obiettivo giornaliero."""
+        total = 0
+        for day_key in self.activity_log.get("days", {}):
+            try:
+                day = dt.date.fromisoformat(day_key)
+            except Exception:
+                continue
+            if day.year == year and day.month == month:
+                total += self.regular_day_extra_seconds(day)
+        return total
+
+    @staticmethod
+    def _activity_display_name(project: str, activity: str) -> str:
+        project_name = str(project).strip() or "Senza progetto"
+        activity_name = str(activity).strip() or "Tempo non classificato"
+        return f"{project_name} - {activity_name}"
+
+    def extra_activity_rows_for_day(self, day: dt.date) -> list[dict]:
+        """Elenca i lavori ai quali sono stati attribuiti secondi EXTRA reali."""
+        total_extra = self.total_extra_for_day_seconds(day)
+        if total_extra <= 0:
+            return []
+        self._normalize_extra_allocations_for_day(day)
+        rows = self._activity_totals_for(day, include_unclassified=True)
+        result = []
+        for item in rows:
+            attributed = max(0, int(item.get("extra_seconds", 0)))
+            if attributed <= 0:
+                continue
+            result.append({**item, "extra_seconds": attributed})
+        result.sort(
+            key=lambda item: (
+                int(item.get("extra_seconds", 0)),
+                str(item.get("last_used", "")),
+            ),
+            reverse=True,
+        )
+        return result
 
     def daily_progress_text(self, day: dt.date) -> str:
         stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
@@ -10062,6 +10535,7 @@ except BaseException as exc:
         totals = stats.setdefault("activity_totals", [])
         for item in totals:
             if isinstance(item, dict) and self._same_activity(item, activity, project):
+                item.setdefault("extra_seconds", 0)
                 return item
         if not create or not activity:
             return None
@@ -10069,6 +10543,7 @@ except BaseException as exc:
             "text": activity,
             "project": project,
             "work_seconds": 0,
+            "extra_seconds": 0,
             "last_used": dt.datetime.now().isoformat(timespec="seconds"),
         }
         totals.append(item)
@@ -10086,8 +10561,93 @@ except BaseException as exc:
 
     def _save_activity_log_idle(self) -> bool:
         self._activity_save_idle_id = 0
-        self._save_activity_log()
+        self._start_activity_log_save_process()
         return False
+
+    def _incremental_extra_seconds(
+        self,
+        day: dt.date,
+        stats: dict,
+        before_work: int,
+        after_work: int,
+    ) -> int:
+        if self._is_special_workday(day, stats):
+            return max(0, after_work - before_work)
+        if not self.day_has_regular_target(day):
+            return 0
+        target = self._daily_target_seconds_for(day)
+        return max(0, after_work - target) - max(0, before_work - target)
+
+    def _normalize_extra_allocations_for_day(self, day: dt.date) -> None:
+        """Mantiene la somma EXTRA dei lavori uguale all'EXTRA reale del giorno.
+
+        I secondi nuovi vengono attribuiti esattamente mentre sono registrati.
+        Per lo storico precedente alla patch, o dopo modifiche manuali, l'eventuale
+        differenza residua viene ricostruita partendo dai lavori più recenti.
+        """
+        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        if not isinstance(stats, dict):
+            return
+        totals = [item for item in stats.get("activity_totals", []) if isinstance(item, dict)]
+        unclassified_work = self.unclassified_time_seconds(day)
+        total_extra = self.total_extra_for_day_seconds(day)
+        if self._is_special_workday(day, stats):
+            for item in totals:
+                item["extra_seconds"] = max(0, int(item.get("work_seconds", 0)))
+            stats["unclassified_extra_seconds"] = unclassified_work
+            return
+
+        for item in totals:
+            work = max(0, int(item.get("work_seconds", 0)))
+            item["extra_seconds"] = min(
+                work,
+                max(0, int(item.get("extra_seconds", 0))),
+            )
+        stats["unclassified_extra_seconds"] = min(
+            unclassified_work,
+            max(0, int(stats.get("unclassified_extra_seconds", 0))),
+        )
+        allocated = sum(int(item.get("extra_seconds", 0)) for item in totals)
+        allocated += int(stats.get("unclassified_extra_seconds", 0))
+
+        if allocated > total_extra:
+            excess = allocated - total_extra
+            # Togli prima dalle attività meno recenti, preservando quelle che
+            # hanno effettivamente occupato la parte finale della giornata.
+            ordered = sorted(totals, key=lambda item: str(item.get("last_used", "")))
+            for item in ordered:
+                if excess <= 0:
+                    break
+                current = max(0, int(item.get("extra_seconds", 0)))
+                removed = min(current, excess)
+                item["extra_seconds"] = current - removed
+                excess -= removed
+            if excess > 0:
+                current = max(0, int(stats.get("unclassified_extra_seconds", 0)))
+                removed = min(current, excess)
+                stats["unclassified_extra_seconds"] = current - removed
+            return
+
+        missing = total_extra - allocated
+        if missing <= 0:
+            return
+        ordered = sorted(
+            totals,
+            key=lambda item: str(item.get("last_used", "")),
+            reverse=True,
+        )
+        for item in ordered:
+            if missing <= 0:
+                break
+            work = max(0, int(item.get("work_seconds", 0)))
+            current = max(0, int(item.get("extra_seconds", 0)))
+            added = min(max(0, work - current), missing)
+            item["extra_seconds"] = current + added
+            missing -= added
+        if missing > 0 and unclassified_work > 0:
+            current = max(0, int(stats.get("unclassified_extra_seconds", 0)))
+            added = min(max(0, unclassified_work - current), missing)
+            stats["unclassified_extra_seconds"] = current + added
 
     def _record_work_second(self, day: dt.date, overtime: bool = False) -> None:
         self._record_work_seconds(day, 1, overtime=overtime)
@@ -10098,7 +10658,12 @@ except BaseException as exc:
             return
         stats = self._stats_for(day)
         self._ensure_target_snapshot(day, stats)
-        stats["work_seconds"] = int(stats.get("work_seconds", 0)) + seconds
+        before_work = max(0, int(stats.get("work_seconds", 0)))
+        after_work = before_work + seconds
+        extra_added = self._incremental_extra_seconds(
+            day, stats, before_work, after_work
+        )
+        stats["work_seconds"] = after_work
         if overtime:
             stats["overtime_seconds"] = int(stats.get("overtime_seconds", 0)) + seconds
         # Aumentando il lavoro possono maturare nuovi blocchi di pausa: eventuali
@@ -10113,6 +10678,9 @@ except BaseException as exc:
             )
             if item is not None:
                 item["work_seconds"] = int(item.get("work_seconds", 0)) + seconds
+                item["extra_seconds"] = max(
+                    0, int(item.get("extra_seconds", 0))
+                ) + extra_added
                 item["last_used"] = dt.datetime.now().isoformat(timespec="seconds")
             if (
                 self.slack_call_tracking_active
@@ -10127,6 +10695,10 @@ except BaseException as exc:
                     )
                     + seconds
                 )
+        elif extra_added > 0:
+            stats["unclassified_extra_seconds"] = max(
+                0, int(stats.get("unclassified_extra_seconds", 0))
+            ) + extra_added
         self._refresh_closed_balance_delta(day)
         if seconds == 1:
             self._touch_stats()
@@ -10222,10 +10794,18 @@ except BaseException as exc:
         item = self._activity_total_entry(stats, activity, project)
         if item is None:
             return
+        before_work = max(0, int(stats.get("work_seconds", 0)))
+        after_work = before_work + seconds
+        extra_added = self._incremental_extra_seconds(
+            day, stats, before_work, after_work
+        )
         item["work_seconds"] = max(0, int(item.get("work_seconds", 0))) + seconds
+        item["extra_seconds"] = max(
+            0, int(item.get("extra_seconds", 0))
+        ) + extra_added
         event_time = self._manual_event_time(day)
         item["last_used"] = event_time
-        stats["work_seconds"] = max(0, int(stats.get("work_seconds", 0))) + seconds
+        stats["work_seconds"] = after_work
         stats["summary_shown"] = False
         self._refresh_closed_balance_delta(day)
         stats.setdefault("activities", []).append(
@@ -10299,6 +10879,7 @@ except BaseException as exc:
         )
         stats["summary_shown"] = False
         self._refresh_closed_balance_delta(day)
+        self._normalize_extra_allocations_for_day(day)
         self._save_activity_log()
         return True
 
@@ -10315,6 +10896,7 @@ except BaseException as exc:
         )
         stats["summary_shown"] = False
         self._refresh_closed_balance_delta(day)
+        self._normalize_extra_allocations_for_day(day)
         self._save_activity_log()
         return True
 
@@ -10393,6 +10975,7 @@ except BaseException as exc:
         )
         stats["summary_shown"] = False
         self._refresh_closed_balance_delta(day)
+        self._normalize_extra_allocations_for_day(day)
         self._remember_project(new_project)
         self._save_activity_log()
         if day == dt.date.today() and self._same_activity(
@@ -10481,6 +11064,7 @@ except BaseException as exc:
         )
         stats["time_transfers"] = stats["time_transfers"][-500:]
         stats["summary_shown"] = False
+        self._normalize_extra_allocations_for_day(day)
         self._remember_project(target_project)
         self._save_activity_log()
         return True
@@ -10511,6 +11095,7 @@ except BaseException as exc:
         ]
         stats["summary_shown"] = False
         self._refresh_closed_balance_delta(day)
+        self._normalize_extra_allocations_for_day(day)
         self._save_activity_log()
         if day == dt.date.today() and self._same_activity(
             {"text": self.current_activity, "project": self.current_project},
@@ -10549,7 +11134,7 @@ except BaseException as exc:
         return escaped
 
     def build_day_plain_text(self, day: dt.date) -> str:
-        """Genera un riepilogo leggibile senza sintassi Markdown."""
+        """Genera un riepilogo testuale con le stesse regole del Markdown."""
         stats = self.activity_log.get("days", {}).get(
             day.isoformat(),
             {
@@ -10561,32 +11146,27 @@ except BaseException as exc:
             },
         )
         rows = self._activity_totals_for(day, include_unclassified=True)
+        extra_rows = self.extra_activity_rows_for_day(day)
         lines = [
             "RIEPILOGO GIORNALIERO",
             format_italian_markdown_date(day),
             "",
-            "ATTIVITÀ SVOLTE",
+            "LAVORI",
         ]
 
         if rows:
-            grouped: dict[str, list[dict]] = {}
-            for item in rows:
-                project = str(item.get("project", "")).strip() or "Senza progetto"
-                grouped.setdefault(project, []).append(item)
-            for project, items in grouped.items():
-                lines.append(project)
-                for item in items:
-                    activity = (
-                        str(item.get("text", "")).strip()
-                        or "Tempo non classificato"
-                    )
-                    duration = self._format_effective_minutes(
-                        int(item.get("work_seconds", 0))
-                    )
-                    lines.append(f"  • {activity}: {duration}")
-                lines.append("")
-            if lines[-1] == "":
-                lines.pop()
+            names = [
+                self._activity_display_name(item.get("project", ""), item.get("text", ""))
+                for item in rows
+            ]
+            width = max(len("Lavoro"), min(72, max(len(name) for name in names)))
+            lines.append(f"{'Lavoro':<{width}} | Orari")
+            lines.append(f"{'-' * width}-+----------------")
+            for item, name in zip(rows, names):
+                duration = self._format_effective_minutes(
+                    int(item.get("work_seconds", 0))
+                )
+                lines.append(f"{name:<{width}} | {duration}")
         else:
             lines.append("Nessuna attività registrata.")
 
@@ -10595,9 +11175,7 @@ except BaseException as exc:
         credited_break_seconds = max(
             0, int(self.credited_break_for_day_seconds(day, stats))
         )
-        recoverable_break_seconds = max(
-            0, break_seconds - credited_break_seconds
-        )
+        recoverable_break_seconds = max(0, break_seconds - credited_break_seconds)
         counted_seconds = max(0, int(self.daily_counted_seconds(day)))
         target_seconds = max(0, int(self._daily_target_seconds_for(day)))
         remaining_seconds = max(0, int(self.daily_remaining_seconds(day)))
@@ -10605,9 +11183,7 @@ except BaseException as exc:
         if bool(stats.get("day_closed", False)):
             balance_after_seconds = int(self.active_time_balance_seconds(day))
         else:
-            balance_after_seconds = int(
-                self.projected_time_balance_for_day_seconds(day)
-            )
+            balance_after_seconds = int(self.projected_time_balance_for_day_seconds(day))
 
         lines.extend(
             [
@@ -10630,12 +11206,9 @@ except BaseException as exc:
             lines.extend(
                 [
                     "",
-                    "GIORNATA EXTRA",
-                    f"Motivo: {self._special_workday_label(day, stats)}",
-                    (
-                        "EXTRA festivo/ferie: "
-                        f"{self._format_effective_minutes(self.special_day_extra_seconds(day))}"
-                    ),
+                    "OBIETTIVO E SALDO",
+                    f"Giornata EXTRA: {self._special_workday_label(day, stats)}",
+                    "Tutto il lavoro effettivo della giornata viene conteggiato come EXTRA.",
                 ]
             )
         elif self.day_has_regular_target(day):
@@ -10652,14 +11225,8 @@ except BaseException as exc:
                         "Tempo ancora da fare: "
                         f"{self._format_effective_minutes(remaining_seconds)}"
                     ),
-                    (
-                        "Saldo iniziale: "
-                        f"{format_signed_hours_minutes(balance_before_seconds)}"
-                    ),
-                    (
-                        "Saldo dopo la giornata: "
-                        f"{format_signed_hours_minutes(balance_after_seconds)}"
-                    ),
+                    f"Saldo iniziale: {format_signed_hours_minutes(balance_before_seconds)}",
+                    f"Saldo dopo la giornata: {format_signed_hours_minutes(balance_after_seconds)}",
                     (
                         "Scelta di chiusura: "
                         f"{str(stats.get('close_choice', '')).strip() or 'non ancora effettuata'}"
@@ -10667,76 +11234,72 @@ except BaseException as exc:
                 ]
             )
         else:
-            lines.extend(
-                [
-                    "",
-                    "OBIETTIVO E SALDO",
-                    "Obiettivo giornaliero: non previsto",
-                ]
-            )
+            lines.extend(["", "OBIETTIVO E SALDO", "Obiettivo giornaliero: non previsto"])
 
         current_month_label = f"{ITALIAN_MONTH_NAMES[day.month - 1]} {day.year}"
         previous_year, previous_month = self.previous_month(day.year, day.month)
-        previous_month_label = (
-            f"{ITALIAN_MONTH_NAMES[previous_month - 1]} {previous_year}"
-        )
-        closure_date = self._extra_closure_date(day.year, day.month)
+        previous_month_label = f"{ITALIAN_MONTH_NAMES[previous_month - 1]} {previous_year}"
+        day_overtime = max(0, int(stats.get("overtime_seconds", 0)))
+        regular_extra = self.regular_day_extra_seconds(day)
+        special_extra = self.special_day_extra_seconds(day)
+        total_extra = self.total_extra_for_day_seconds(day)
+        month_regular_extra = self.month_regular_extra_seconds(day.year, day.month)
+        month_special_extra = self.month_special_extra_seconds(day.year, day.month)
         lines.extend(
             [
                 "",
                 "STRAORDINARI ED EXTRA",
                 (
-                    "Straordinario oltre fascia del giorno: "
-                    f"{self._format_effective_minutes(int(stats.get('overtime_seconds', 0)))}"
+                    "Regola EXTRA: nei giorni ordinari conta soltanto il lavoro effettivo "
+                    f"oltre {self._format_effective_minutes(target_seconds)}; nei giorni festivi, "
+                    "di ferie o non lavorativi conta tutto il lavoro svolto."
                 ),
                 (
-                    "Settimana ordinaria: "
-                    f"{self._format_effective_minutes(self.regular_week_counted_seconds(day))} su "
-                    f"{self._format_effective_minutes(self._weekly_target_seconds_for(day))}"
+                    "Lavoro oltre fascia oraria: "
+                    f"{self._format_effective_minutes(day_overtime)} "
+                    "(dato informativo, non viene sommato separatamente agli EXTRA)"
                 ),
                 (
-                    "EXTRA oltre limite settimanale: "
-                    f"{self._format_effective_minutes(self.weekly_extra_seconds(day))}"
+                    "EXTRA oltre obiettivo giornaliero: "
+                    f"{self._format_effective_minutes(regular_extra)}"
                 ),
                 (
-                    "EXTRA settimanale attribuito al giorno: "
-                    f"{self._format_effective_minutes(self.weekly_extra_for_day_seconds(day))}"
+                    "EXTRA per giornata festiva/non lavorativa: "
+                    f"{self._format_effective_minutes(special_extra)}"
                 ),
+                f"EXTRA totale del giorno: {self._format_effective_minutes(total_extra)}",
+                f"EXTRA {current_month_label}: {self._format_effective_minutes(self.month_extra_seconds(day.year, day.month))}",
+                f"Di cui oltre obiettivo giornaliero: {self._format_effective_minutes(month_regular_extra)}",
+                f"Di cui festivi/ferie/non lavorativi: {self._format_effective_minutes(month_special_extra)}",
                 (
-                    "EXTRA totale del giorno: "
-                    f"{self._format_effective_minutes(self.total_extra_for_day_seconds(day))}"
-                ),
-                (
-                    f"EXTRA {current_month_label}: "
-                    f"{self._format_effective_minutes(self.month_extra_seconds(day.year, day.month))}"
-                ),
-                (
-                    "Di cui EXTRA festivi/ferie: "
-                    f"{self._format_effective_minutes(self.month_special_extra_seconds(day.year, day.month))}"
-                ),
-                (
-                    f"Straordinario oltre fascia {current_month_label}: "
-                    f"{self._format_effective_minutes(self.month_overtime_seconds(day.year, day.month))}"
-                ),
-                (
-                    f"EXTRA riportato da {previous_month_label}: "
+                    f"EXTRA {previous_month_label} (solo confronto): "
                     f"{self._format_effective_minutes(self.month_extra_seconds(previous_year, previous_month))}"
                 ),
+                f"Saldo ore attivo: {format_signed_hours_minutes(self.active_time_balance_seconds())}",
                 (
-                    f"Straordinario riportato da {previous_month_label}: "
-                    f"{self._format_effective_minutes(self.month_overtime_seconds(previous_year, previous_month))}"
+                    "Credito del saldo ore chiuso nel mese: "
+                    f"{self._format_effective_minutes(self.closed_balance_extra_seconds(day.year, day.month))} "
+                    "(non sommato agli EXTRA giornalieri)"
                 ),
-                (
-                    "Saldo ore attivo: "
-                    f"{format_signed_hours_minutes(self.active_time_balance_seconds())}"
-                ),
-                (
-                    "EXTRA da saldo chiuso nel mese: "
-                    f"{self._format_effective_minutes(self.closed_balance_extra_seconds(day.year, day.month))}"
-                ),
-                f"Data di chiusura saldo del mese: {closure_date.strftime('%d/%m/%Y')}",
             ]
         )
+
+        lines.extend(["", "LAVORI CHE HANNO MATURATO EXTRA (ATTRIBUZIONE PER ATTIVITÀ)"])
+        if extra_rows:
+            extra_names = [
+                self._activity_display_name(item.get("project", ""), item.get("text", ""))
+                for item in extra_rows
+            ]
+            width = max(len("Lavoro"), min(72, max(len(name) for name in extra_names)))
+            lines.append(f"{'Lavoro':<{width}} | Orari EXTRA")
+            lines.append(f"{'-' * width}-+----------------")
+            for item, name in zip(extra_rows, extra_names):
+                lines.append(
+                    f"{name:<{width}} | "
+                    f"{self._format_effective_minutes(int(item.get('extra_seconds', 0)))}"
+                )
+        else:
+            lines.append("Nessun lavoro ha maturato ore EXTRA in questa giornata.")
         return "\n".join(lines)
 
     def build_day_markdown(self, day: dt.date) -> str:
@@ -10751,131 +11314,137 @@ except BaseException as exc:
             },
         )
         rows = self._activity_totals_for(day, include_unclassified=True)
-        lines = [f"# {format_italian_markdown_date(day)}", ""]
+        extra_rows = self.extra_activity_rows_for_day(day)
+        lines = [f"# {format_italian_markdown_date(day)}", "", "## Lavori", ""]
         if rows:
-            grouped: dict[str, list[dict]] = {}
+            lines.extend(["| Lavoro | Orari |", "|---|---:|"])
             for item in rows:
-                project = str(item.get("project", "")).strip() or "Senza progetto"
-                grouped.setdefault(project, []).append(item)
-            for project, items in grouped.items():
-                lines.append(f"- **{self._markdown_escape(project)}**")
-                for item in items:
-                    activity = str(item.get("text", "")).strip() or "Tempo non classificato"
-                    if self.settings.markdown_include_task_times:
-                        duration = self._format_effective_minutes(int(item.get("work_seconds", 0)))
-                        lines.append(
-                            f"  - {self._markdown_escape(activity)} — "
-                            f"{self._markdown_escape(duration)}"
-                        )
-                    else:
-                        lines.append(f"  - {self._markdown_escape(activity)}")
+                name = self._activity_display_name(
+                    item.get("project", ""), item.get("text", "")
+                )
+                duration = self._format_effective_minutes(
+                    int(item.get("work_seconds", 0))
+                )
+                lines.append(
+                    f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
+                )
         else:
-            lines.append("- Nessuna attività registrata.")
+            lines.append("Nessuna attività registrata.")
 
-        work = self._format_effective_minutes(int(stats.get("work_seconds", 0)))
-        pause = self._format_effective_minutes(int(stats.get("break_seconds", 0)))
-        credited_pause = self._format_effective_minutes(
-            self.credited_break_for_day_seconds(day, stats)
+        work_seconds = max(0, int(stats.get("work_seconds", 0)))
+        break_seconds = max(0, int(stats.get("break_seconds", 0)))
+        credited_break_seconds = max(
+            0, int(self.credited_break_for_day_seconds(day, stats))
         )
-        counted = self._format_effective_minutes(self.daily_counted_seconds(day))
-        target = self._format_effective_minutes(self._daily_target_seconds_for(day))
-        remaining = self._format_effective_minutes(self.daily_remaining_seconds(day))
-        balance_before_seconds = self.time_balance_before_day_seconds(day)
+        recoverable_break_seconds = max(0, break_seconds - credited_break_seconds)
+        counted_seconds = max(0, int(self.daily_counted_seconds(day)))
+        target_seconds = max(0, int(self._daily_target_seconds_for(day)))
+        remaining_seconds = max(0, int(self.daily_remaining_seconds(day)))
+        balance_before_seconds = int(self.time_balance_before_day_seconds(day))
         if bool(stats.get("day_closed", False)):
-            balance_after_seconds = self.active_time_balance_seconds(day)
+            balance_after_seconds = int(self.active_time_balance_seconds(day))
         else:
-            balance_after_seconds = self.projected_time_balance_for_day_seconds(day)
-        balance_before = format_signed_hours_minutes(balance_before_seconds)
-        balance_after = format_signed_hours_minutes(balance_after_seconds)
-        day_overtime = self._format_effective_minutes(int(stats.get("overtime_seconds", 0)))
-        special_extra = self._format_effective_minutes(self.special_day_extra_seconds(day))
-        weekly_day_extra = self._format_effective_minutes(self.weekly_extra_for_day_seconds(day))
-        total_day_extra = self._format_effective_minutes(self.total_extra_for_day_seconds(day))
-        week_counted = self._format_effective_minutes(self.regular_week_counted_seconds(day))
-        week_target = self._format_effective_minutes(self._weekly_target_seconds_for(day))
-        week_extra = self._format_effective_minutes(self.weekly_extra_seconds(day))
-        month_overtime = self._format_effective_minutes(
-            self.month_overtime_seconds(day.year, day.month)
-        )
-        month_extra = self._format_effective_minutes(self.month_extra_seconds(day.year, day.month))
-        month_special_extra = self._format_effective_minutes(
-            self.month_special_extra_seconds(day.year, day.month)
-        )
-        month_closed_balance_extra = self._format_effective_minutes(
-            self.closed_balance_extra_seconds(day.year, day.month)
-        )
-        closure_date = self._extra_closure_date(day.year, day.month)
-        previous_year, previous_month = self.previous_month(day.year, day.month)
-        previous_overtime = self._format_effective_minutes(
-            self.month_overtime_seconds(previous_year, previous_month)
-        )
-        previous_extra = self._format_effective_minutes(
-            self.month_extra_seconds(previous_year, previous_month)
-        )
-        current_month_label = f"{ITALIAN_MONTH_NAMES[day.month - 1]} {day.year}"
-        previous_month_label = f"{ITALIAN_MONTH_NAMES[previous_month - 1]} {previous_year}"
-        lines.extend(["", f"- **Totale lavoro:** {self._markdown_escape(work)}"])
-        lines.append(f"- **Totale pause:** {self._markdown_escape(pause)}")
-        lines.append(
-            f"- **Pausa conteggiata nell’obiettivo giornaliero:** {self._markdown_escape(credited_pause)}"
+            balance_after_seconds = int(self.projected_time_balance_for_day_seconds(day))
+
+        lines.extend(
+            [
+                "",
+                "## Tempi della giornata",
+                "",
+                f"- **Lavoro effettivo:** {self._markdown_escape(self._format_effective_minutes(work_seconds))}",
+                f"- **Pause totali:** {self._markdown_escape(self._format_effective_minutes(break_seconds))}",
+                f"- **Pausa conteggiata nell’obiettivo:** {self._markdown_escape(self._format_effective_minutes(credited_break_seconds))}",
+                f"- **Pausa da recuperare:** {self._markdown_escape(self._format_effective_minutes(recoverable_break_seconds))}",
+                "",
+                "## Obiettivo e saldo",
+                "",
+            ]
         )
         if self._is_special_workday(day, stats):
-            lines.append(
-                f"- **Giornata lavorativa EXTRA:** "
-                f"{self._markdown_escape(self._special_workday_label(day, stats))}"
+            lines.extend(
+                [
+                    f"- **Giornata EXTRA:** {self._markdown_escape(self._special_workday_label(day, stats))}",
+                    "- Tutto il lavoro effettivo della giornata viene conteggiato come EXTRA.",
+                ]
             )
-            lines.append(f"- **EXTRA festivo/ferie:** {self._markdown_escape(special_extra)}")
         elif self.day_has_regular_target(day):
-            lines.append(
-                f"- **Obiettivo giornaliero:** {self._markdown_escape(counted)} / "
-                f"{self._markdown_escape(target)}"
-            )
-            lines.append(f"- **Tempo mancante:** {self._markdown_escape(remaining)}")
-            lines.append(f"- **Saldo iniziale:** {self._markdown_escape(balance_before)}")
-            lines.append(f"- **Saldo dopo la giornata:** {self._markdown_escape(balance_after)}")
-            lines.append(
-                f"- **Scelta di chiusura:** "
-                f"{self._markdown_escape(str(stats.get('close_choice', '')).strip() or 'non ancora effettuata')}"
+            lines.extend(
+                [
+                    f"- **Avanzamento:** {self._markdown_escape(self._format_effective_minutes(counted_seconds))} / {self._markdown_escape(self._format_effective_minutes(target_seconds))}",
+                    f"- **Tempo ancora da fare:** {self._markdown_escape(self._format_effective_minutes(remaining_seconds))}",
+                    f"- **Saldo iniziale:** {self._markdown_escape(format_signed_hours_minutes(balance_before_seconds))}",
+                    f"- **Saldo dopo la giornata:** {self._markdown_escape(format_signed_hours_minutes(balance_after_seconds))}",
+                    f"- **Scelta di chiusura:** {self._markdown_escape(str(stats.get('close_choice', '')).strip() or 'non ancora effettuata')}",
+                ]
             )
         else:
             lines.append("- **Obiettivo giornaliero:** non previsto")
+
+        current_month_label = f"{ITALIAN_MONTH_NAMES[day.month - 1]} {day.year}"
+        previous_year, previous_month = self.previous_month(day.year, day.month)
+        previous_month_label = f"{ITALIAN_MONTH_NAMES[previous_month - 1]} {previous_year}"
+        day_overtime = max(0, int(stats.get("overtime_seconds", 0)))
+        regular_extra = self.regular_day_extra_seconds(day)
+        special_extra = self.special_day_extra_seconds(day)
+        total_extra = self.total_extra_for_day_seconds(day)
         lines.extend(
             [
-                f"- **Straordinario oltre fascia del giorno:** {self._markdown_escape(day_overtime)}",
-                f"- **Settimana ordinaria:** {self._markdown_escape(week_counted)} / "
-                f"{self._markdown_escape(week_target)}",
-                f"- **EXTRA oltre limite settimanale:** {self._markdown_escape(week_extra)}",
-                f"- **EXTRA settimanale attribuito al giorno:** {self._markdown_escape(weekly_day_extra)}",
-                f"- **EXTRA totale del giorno:** {self._markdown_escape(total_day_extra)}",
-                f"- **EXTRA {self._markdown_escape(current_month_label)}:** "
-                f"{self._markdown_escape(month_extra)}",
-                f"- **Di cui EXTRA festivi/ferie:** {self._markdown_escape(month_special_extra)}",
-                f"- **Straordinario oltre fascia {self._markdown_escape(current_month_label)}:** "
-                f"{self._markdown_escape(month_overtime)}",
-                f"- **EXTRA riportato dal mese precedente ({self._markdown_escape(previous_month_label)}):** "
-                f"{self._markdown_escape(previous_extra)}",
-                f"- **Straordinario oltre fascia del mese precedente "
-                f"({self._markdown_escape(previous_month_label)}):** "
-                f"{self._markdown_escape(previous_overtime)}",
-                f"- **Saldo ore attivo:** "
-                f"{self._markdown_escape(format_signed_hours_minutes(self.active_time_balance_seconds()))}",
-                f"- **EXTRA da saldo chiuso nel mese:** "
-                f"{self._markdown_escape(month_closed_balance_extra)}",
-                f"- **Data di chiusura saldo del mese:** "
-                f"{self._markdown_escape(closure_date.strftime('%d/%m/%Y'))}",
+                "",
+                "## Straordinari ed EXTRA",
+                "",
+                (
+                    "La regola EXTRA considera, nei giorni ordinari, soltanto il lavoro "
+                    f"effettivo oltre {self._markdown_escape(self._format_effective_minutes(target_seconds))}; "
+                    "nei giorni festivi, di ferie o non lavorativi considera tutto il lavoro svolto."
+                ),
+                "",
+                f"- **Lavoro oltre fascia oraria:** {self._markdown_escape(self._format_effective_minutes(day_overtime))} _(dato informativo, non sommato separatamente agli EXTRA)_",
+                f"- **EXTRA oltre obiettivo giornaliero:** {self._markdown_escape(self._format_effective_minutes(regular_extra))}",
+                f"- **EXTRA per giornata festiva/non lavorativa:** {self._markdown_escape(self._format_effective_minutes(special_extra))}",
+                f"- **EXTRA totale del giorno:** {self._markdown_escape(self._format_effective_minutes(total_extra))}",
+                f"- **EXTRA {self._markdown_escape(current_month_label)}:** {self._markdown_escape(self._format_effective_minutes(self.month_extra_seconds(day.year, day.month)))}",
+                f"- **Di cui oltre obiettivo giornaliero:** {self._markdown_escape(self._format_effective_minutes(self.month_regular_extra_seconds(day.year, day.month)))}",
+                f"- **Di cui festivi/ferie/non lavorativi:** {self._markdown_escape(self._format_effective_minutes(self.month_special_extra_seconds(day.year, day.month)))}",
+                f"- **EXTRA {self._markdown_escape(previous_month_label)} (solo confronto):** {self._markdown_escape(self._format_effective_minutes(self.month_extra_seconds(previous_year, previous_month)))}",
+                f"- **Saldo ore attivo:** {self._markdown_escape(format_signed_hours_minutes(self.active_time_balance_seconds()))}",
+                f"- **Credito del saldo ore chiuso nel mese:** {self._markdown_escape(self._format_effective_minutes(self.closed_balance_extra_seconds(day.year, day.month)))} _(non sommato agli EXTRA giornalieri)_",
+                "",
+                "### Lavori che hanno maturato EXTRA (attribuzione per attività)",
+                "",
             ]
         )
+        if extra_rows:
+            lines.extend(["| Lavoro | Orari EXTRA |", "|---|---:|"])
+            for item in extra_rows:
+                name = self._activity_display_name(
+                    item.get("project", ""), item.get("text", "")
+                )
+                duration = self._format_effective_minutes(
+                    int(item.get("extra_seconds", 0))
+                )
+                lines.append(
+                    f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
+                )
+        else:
+            lines.append("Nessun lavoro ha maturato ore EXTRA in questa giornata.")
         return "\n".join(lines)
 
     def build_month_overtime_markdown(self, year: int, month: int) -> str:
         month_label = f"{ITALIAN_MONTH_NAMES[month - 1]} {year}"
-        lines = [f"# Straordinari ed EXTRA {month_label}", ""]
-        closed_balance_extra = self.closed_balance_extra_seconds(year, month)
-        closure_date = self._extra_closure_date(year, month)
+        lines = [
+            f"# Straordinari ed EXTRA {month_label}",
+            "",
+            (
+                "Gli EXTRA sono calcolati giornata per giornata: nei giorni ordinari "
+                "conta il lavoro effettivo oltre l’obiettivo giornaliero; nei giorni "
+                "festivi, di ferie o non lavorativi conta tutto il lavoro svolto."
+            ),
+            "",
+        ]
         overtime_total = 0
         extra_total = 0
         special_total = 0
-        weekly_total = 0
+        regular_total = 0
         rows: list[tuple[dt.date, int, int, int]] = []
         for day_key, stats in self.activity_log.get("days", {}).items():
             if not isinstance(stats, dict):
@@ -10887,67 +11456,62 @@ except BaseException as exc:
             if day.year != year or day.month != month:
                 continue
             overtime = max(0, int(stats.get("overtime_seconds", 0)))
+            regular_extra = self.regular_day_extra_seconds(day)
             special_extra = self.special_day_extra_seconds(day)
-            weekly_extra = self.weekly_extra_for_day_seconds(day)
-            total_extra = special_extra + weekly_extra
+            total_extra = regular_extra + special_extra
             if overtime <= 0 and total_extra <= 0:
                 continue
-            rows.append((day, overtime, special_extra, weekly_extra))
+            rows.append((day, overtime, regular_extra, special_extra))
             overtime_total += overtime
+            regular_total += regular_extra
             special_total += special_extra
-            weekly_total += weekly_extra
             extra_total += total_extra
+
         rows.sort(key=lambda item: item[0])
         if rows:
-            for day, overtime, special_extra, weekly_extra in rows:
-                details = []
-                if overtime:
-                    details.append(
-                        f"oltre fascia {self._format_effective_minutes(overtime)}"
-                    )
-                if weekly_extra:
-                    details.append(
-                        f"EXTRA settimanale {self._format_effective_minutes(weekly_extra)}"
-                    )
-                if special_extra:
-                    label = self._special_workday_label(day)
-                    details.append(
-                        f"EXTRA festivo/ferie {self._format_effective_minutes(special_extra)} "
-                        f"({label})"
-                    )
+            for day, overtime, regular_extra, special_extra in rows:
+                lines.extend([f"## {format_italian_markdown_date(day)}", ""])
                 lines.append(
-                    f"- **{format_italian_markdown_date(day)}:** "
-                    f"{self._markdown_escape(' · '.join(details))}"
+                    f"- **Lavoro oltre fascia oraria:** {self._markdown_escape(self._format_effective_minutes(overtime))} _(dato informativo)_"
                 )
+                lines.append(
+                    f"- **EXTRA oltre obiettivo giornaliero:** {self._markdown_escape(self._format_effective_minutes(regular_extra))}"
+                )
+                if special_extra:
+                    lines.append(
+                        f"- **EXTRA giornata festiva/non lavorativa:** {self._markdown_escape(self._format_effective_minutes(special_extra))} ({self._markdown_escape(self._special_workday_label(day))})"
+                    )
+                extra_rows = self.extra_activity_rows_for_day(day)
+                if extra_rows:
+                    lines.extend(["", "| Lavoro | Orari EXTRA |", "|---|---:|"])
+                    for item in extra_rows:
+                        name = self._activity_display_name(
+                            item.get("project", ""), item.get("text", "")
+                        )
+                        duration = self._format_effective_minutes(
+                            int(item.get("extra_seconds", 0))
+                        )
+                        lines.append(
+                            f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
+                        )
+                lines.append("")
         else:
-            lines.append("- Nessuno straordinario o EXTRA registrato nel mese.")
+            lines.append("Nessuno straordinario o EXTRA registrato nel mese.")
+            lines.append("")
 
         previous_year, previous_month = self.previous_month(year, month)
         previous_label = f"{ITALIAN_MONTH_NAMES[previous_month - 1]} {previous_year}"
-        previous_overtime = self.month_overtime_seconds(previous_year, previous_month)
-        previous_extra = self.month_extra_seconds(previous_year, previous_month)
         lines.extend(
             [
+                "## Totali",
                 "",
-                f"- **Totale straordinario oltre fascia {self._markdown_escape(month_label)}:** "
-                f"{self._markdown_escape(self._format_effective_minutes(overtime_total))}",
-                f"- **Totale EXTRA {self._markdown_escape(month_label)}:** "
-                f"{self._markdown_escape(self._format_effective_minutes(extra_total))}",
-                f"- **Di cui EXTRA oltre limite settimanale:** "
-                f"{self._markdown_escape(self._format_effective_minutes(weekly_total))}",
-                f"- **Di cui EXTRA festivi/ferie:** "
-                f"{self._markdown_escape(self._format_effective_minutes(special_total))}",
-                f"- **EXTRA riportato dal mese precedente ({self._markdown_escape(previous_label)}):** "
-                f"{self._markdown_escape(self._format_effective_minutes(previous_extra))}",
-                f"- **Straordinario oltre fascia del mese precedente "
-                f"({self._markdown_escape(previous_label)}):** "
-                f"{self._markdown_escape(self._format_effective_minutes(previous_overtime))}",
-                f"- **EXTRA da saldo ore chiuso nel mese:** "
-                f"{self._markdown_escape(self._format_effective_minutes(closed_balance_extra))}",
-                f"- **Data prevista/effettiva di chiusura saldo:** "
-                f"{self._markdown_escape(closure_date.strftime('%d/%m/%Y'))}",
-                f"- **Saldo ore attivo attuale:** "
-                f"{self._markdown_escape(format_signed_hours_minutes(self.active_time_balance_seconds()))}",
+                f"- **Totale lavoro oltre fascia {self._markdown_escape(month_label)}:** {self._markdown_escape(self._format_effective_minutes(overtime_total))} _(dato informativo, non sommato separatamente agli EXTRA)_",
+                f"- **Totale EXTRA {self._markdown_escape(month_label)}:** {self._markdown_escape(self._format_effective_minutes(extra_total))}",
+                f"- **Di cui oltre obiettivo giornaliero:** {self._markdown_escape(self._format_effective_minutes(regular_total))}",
+                f"- **Di cui festivi/ferie/non lavorativi:** {self._markdown_escape(self._format_effective_minutes(special_total))}",
+                f"- **EXTRA {self._markdown_escape(previous_label)} (solo confronto):** {self._markdown_escape(self._format_effective_minutes(self.month_extra_seconds(previous_year, previous_month)))}",
+                f"- **Credito del saldo ore chiuso nel mese:** {self._markdown_escape(self._format_effective_minutes(self.closed_balance_extra_seconds(year, month)))} _(non sommato agli EXTRA giornalieri)_",
+                f"- **Saldo ore attivo attuale:** {self._markdown_escape(format_signed_hours_minutes(self.active_time_balance_seconds()))}",
             ]
         )
         return "\n".join(lines)
@@ -10994,6 +11558,9 @@ except BaseException as exc:
                     "text": str(item.get("text", "")).strip(),
                     "project": str(item.get("project", "")).strip(),
                     "work_seconds": seconds,
+                    "extra_seconds": min(
+                        seconds, max(0, int(item.get("extra_seconds", 0)))
+                    ),
                     "last_used": str(item.get("last_used", "")),
                 }
             )
@@ -11004,6 +11571,10 @@ except BaseException as exc:
                     "text": "Tempo precedente non classificato",
                     "project": "",
                     "work_seconds": total_work - allocated,
+                    "extra_seconds": min(
+                        total_work - allocated,
+                        max(0, int(stats.get("unclassified_extra_seconds", 0))),
+                    ),
                     "last_used": "",
                     "unclassified": True,
                 }
@@ -11048,7 +11619,7 @@ except BaseException as exc:
                 if not text or key in seen:
                     continue
                 seen.add(key)
-                display = f"{project} — {text}" if project else text
+                display = self._activity_display_name(project, text)
                 duration = self._format_effective_minutes(int(item.get("work_seconds", 0)))
                 options.append(
                     {
@@ -11120,7 +11691,7 @@ except BaseException as exc:
                     "☎ chiusura · pausa +"
                     f"{format_compact_time(self._call_pause_overdue_seconds())}"
                 )
-            return "☎ chiusura chiamata"
+            return "☎ chiusura Call"
         if not self.settings.enabled:
             return "OFF"
         elif self.day_suspended:
@@ -11207,9 +11778,9 @@ except BaseException as exc:
                 or self.settings.slack_call_default_project
             )
             call_title = (
-                "Modalità chiamata"
+                "Modalità Call"
                 if self.slack_call_manual_mode
-                else "Chiamata Slack"
+                else "Call Slack"
             )
             caller = (
                 f" con {self.slack_call_caller_name}"
@@ -11238,9 +11809,7 @@ except BaseException as exc:
             previous = ""
             if self.current_activity:
                 previous_name = (
-                    f"{self.current_project} — {self.current_activity}"
-                    if self.current_project
-                    else self.current_activity
+                    self._activity_display_name(self.current_project, self.current_activity)
                 )
                 previous = f" — poi riprende: {previous_name}"
             if self.required_pause_after_call:
@@ -11270,12 +11839,12 @@ except BaseException as exc:
         if self.call_cycle_hold_active:
             if self.required_pause_after_call:
                 return (
-                    "Chiamata conclusa: attendo la descrizione o il ritardo di 30 secondi. "
+                    "Call conclusa: attendo la descrizione o il ritardo di 30 secondi. "
                     "La pausa è scaduta da "
                     f"{format_hhmmss(self._call_pause_overdue_seconds())}."
                 )
             return (
-                "Chiamata conclusa: attendo la descrizione prima di riprendere il timer."
+                "Call conclusa: attendo la descrizione prima di riprendere il timer."
             )
         if not self.settings.enabled:
             return "Promemoria disattivato — timer congelato"
@@ -11356,7 +11925,7 @@ except BaseException as exc:
             return f"Fermati tra: {format_mmss(self.grace_remaining)}"
         activity = ""
         if self.current_activity:
-            current = f"{self.current_project} — {self.current_activity}" if self.current_project else self.current_activity
+            current = self._activity_display_name(self.current_project, self.current_activity)
             activity = f" — {current}"
         return f"Prossima pausa: {format_mmss(self.work_remaining)}{activity}"
 
@@ -11391,6 +11960,8 @@ except BaseException as exc:
 
     def quit(self) -> None:
         self._ui_watchdog_stop.set()
+        self._activity_save_generation += 1
+        self._write_activity_generation(self._activity_save_generation)
         self._stop_slack_notification_monitor()
         for dialog in list(self._message_dialogs):
             try:
@@ -11403,8 +11974,8 @@ except BaseException as exc:
             # con il nome generico, perché la finestra descrizione non potrebbe
             # essere completata dopo l'uscita dal ciclo GTK.
             self._finish_slack_call_tracking(ask_description=False)
-        self._save_activity_log()
-        self._save_runtime_state(force=True)
+        self._save_activity_log_sync_for_exit()
+        self._save_runtime_state_sync_for_exit()
         self._remove_pid_file()
         Gtk.main_quit()
 
