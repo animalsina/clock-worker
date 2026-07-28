@@ -5809,7 +5809,10 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             start_or_resume.connect("activate", lambda *_: self.request_start_work_now())
             menu.append(start_or_resume)
 
-        if self.manual_break or self.in_break or self.waiting_return:
+        if self.in_break:
+            pause_item = Gtk.MenuItem(label="Termina la pausa adesso")
+            pause_item.connect("activate", lambda *_: self.finish_break_now())
+        elif self.waiting_return:
             pause_item = Gtk.MenuItem(label="Riprendi il lavoro adesso")
             pause_item.connect("activate", lambda *_: self.resume_work_now())
         else:
@@ -7923,6 +7926,17 @@ except BaseException as exc:
         self.update_indicator_menu()
         self._update_ui()
 
+    def finish_break_now(self) -> None:
+        """Termina subito la pausa e apre il normale flusso di rientro."""
+        if self.waiting_return:
+            self._show_return_activity_prompt()
+            self.update_indicator_menu()
+            self._update_ui()
+            return
+        if not self.in_break:
+            return
+        self.resume_work_now()
+
     def request_finish_day_early(self) -> None:
         if self.compensating_daily_balance:
             self.finish_daily_compensation_now()
@@ -9582,6 +9596,7 @@ except BaseException as exc:
             self._prepare_end_of_day(self.current_session_date or dt.date.today(), explicit=True)
             return
         self._save_runtime_state(force=True)
+        self.update_indicator_menu()
         self._update_ui()
 
     def _finish_break(self) -> None:
@@ -9600,6 +9615,8 @@ except BaseException as exc:
         self._play_timer_end_sound()
         self._save_runtime_state(force=True)
         self._show_return_activity_prompt()
+        self.update_indicator_menu()
+        self._update_ui()
 
     def _return_break_info_lines(self) -> list[str]:
         elapsed = max(0, int(self.break_elapsed))
