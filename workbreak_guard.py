@@ -211,6 +211,7 @@ class Settings:
         self.beep_count = clamp_int(self.beep_count, 0, 20)
         self.beep_interval_seconds = clamp_int(self.beep_interval_seconds, 5, 300)
         self.beep_volume = max(0.0, min(float(self.beep_volume), 0.30))
+        self.markdown_include_task_times = bool(self.markdown_include_task_times)
         self.local_backup_enabled = bool(self.local_backup_enabled)
         self.local_backup_folder = os.path.expandvars(
             os.path.expanduser(str(self.local_backup_folder or DEFAULT_LOCAL_BACKUP_DIR))
@@ -2039,7 +2040,7 @@ class DayChartView(Gtk.ScrolledWindow):
 
 
 class DaySummaryWindow(Gtk.Window):
-    """Riepilogo giornaliero con grafico, testo leggibile e Markdown."""
+    """Riepilogo giornaliero con lista copiabile, grafico e dettagli."""
 
     def __init__(
         self,
@@ -2074,6 +2075,18 @@ class DaySummaryWindow(Gtk.Window):
         self.notebook.set_scrollable(True)
         outer.pack_start(self.notebook, True, True, 0)
 
+        task_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.task_list_view = Gtk.TextView()
+        self.task_list_view.set_editable(True)
+        self.task_list_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.task_list_view.set_monospace(True)
+        self.task_list_view.get_buffer().set_text(app.build_day_task_list(day))
+        task_list_scroll = Gtk.ScrolledWindow()
+        task_list_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        task_list_scroll.add(self.task_list_view)
+        task_list_box.pack_start(task_list_scroll, True, True, 0)
+        self.notebook.append_page(task_list_box, Gtk.Label(label="Lista lavori"))
+
         self.chart_view = DayChartView(app, day)
         self.notebook.append_page(self.chart_view, Gtk.Label(label="Grafico"))
 
@@ -2103,6 +2116,17 @@ class DaySummaryWindow(Gtk.Window):
 
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         outer.pack_start(footer, False, False, 0)
+
+        copy_task_list_button = Gtk.Button(label="Copia lista lavori")
+        copy_task_list_button.connect(
+            "clicked",
+            lambda button: self._copy_view_text(
+                self.task_list_view,
+                button,
+                "Copia lista lavori",
+            ),
+        )
+        footer.pack_start(copy_task_list_button, False, False, 0)
 
         copy_text_button = Gtk.Button(label="Copia testo")
         copy_text_button.connect(
@@ -2145,6 +2169,9 @@ class DaySummaryWindow(Gtk.Window):
         self.present()
 
     def _refresh_summary(self) -> None:
+        self.task_list_view.get_buffer().set_text(
+            self.app.build_day_task_list(self.day)
+        )
         self.chart_view.refresh()
         self.plain_text_view.get_buffer().set_text(
             self.app.build_day_plain_text(self.day)
@@ -3736,10 +3763,15 @@ class SettingsWindow(Gtk.Window):
         row = self._labeled(grid, row, "↻ Calendario e giornate EXTRA", holidays_box)
 
         self.markdown_include_task_times = Gtk.CheckButton(
-            label="Mostra sempre gli orari dei lavori nei riepiloghi"
+            label="Mostra la durata accanto ai lavori nei riepiloghi dettagliati"
         )
-        self.markdown_include_task_times.set_active(True)
-        self.markdown_include_task_times.set_sensitive(False)
+        self.markdown_include_task_times.set_active(
+            self.edit_settings.markdown_include_task_times
+        )
+        self.markdown_include_task_times.set_tooltip_text(
+            "Se disattivata, i riepiloghi dettagliati elencano i lavori senza la "
+            "durata. La scheda Lista lavori resta sempre completamente pulita."
+        )
         grid.attach(self.markdown_include_task_times, 0, row, 2, 1)
         row += 1
 
@@ -11150,6 +11182,36 @@ except BaseException as exc:
             escaped = escaped.replace(char, f"\\{char}")
         return escaped
 
+    def build_day_task_list(self, day: dt.date) -> str:
+        """Restituisce soltanto i lavori del giorno, uno per riga e senza formattazione."""
+        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        rows = self._activity_totals_for(day, include_unclassified=False)
+        names: list[str] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add(project: object, activity: object) -> None:
+            project_name = str(project or "").strip()
+            activity_name = str(activity or "").strip()
+            if not activity_name:
+                return
+            key = (project_name.casefold(), activity_name.casefold())
+            if key in seen:
+                return
+            seen.add(key)
+            names.append(self._activity_display_name(project_name, activity_name))
+
+        if isinstance(stats, dict):
+            for event in stats.get("activities", []):
+                if isinstance(event, dict):
+                    add(event.get("project", ""), event.get("text", ""))
+
+        # Completa la lista con eventuali attività aggregate non più presenti
+        # nella cronologia, mantenendo il testo finale privo di orari e simboli.
+        for item in rows:
+            add(item.get("project", ""), item.get("text", ""))
+
+        return "\n".join(names)
+
     def build_day_plain_text(self, day: dt.date) -> str:
         """Genera un riepilogo testuale con le stesse regole del Markdown."""
         stats = self.activity_log.get("days", {}).get(
@@ -11176,14 +11238,17 @@ except BaseException as exc:
                 self._activity_display_name(item.get("project", ""), item.get("text", ""))
                 for item in rows
             ]
-            width = max(len("Lavoro"), min(72, max(len(name) for name in names)))
-            lines.append(f"{'Lavoro':<{width}} | Orari")
-            lines.append(f"{'-' * width}-+----------------")
-            for item, name in zip(rows, names):
-                duration = self._format_effective_minutes(
-                    int(item.get("work_seconds", 0))
-                )
-                lines.append(f"{name:<{width}} | {duration}")
+            if self.settings.markdown_include_task_times:
+                width = max(len("Lavoro"), min(72, max(len(name) for name in names)))
+                lines.append(f"{'Lavoro':<{width}} | Orari")
+                lines.append(f"{'-' * width}-+----------------")
+                for item, name in zip(rows, names):
+                    duration = self._format_effective_minutes(
+                        int(item.get("work_seconds", 0))
+                    )
+                    lines.append(f"{name:<{width}} | {duration}")
+            else:
+                lines.extend(names)
         else:
             lines.append("Nessuna attività registrata.")
 
@@ -11307,14 +11372,17 @@ except BaseException as exc:
                 self._activity_display_name(item.get("project", ""), item.get("text", ""))
                 for item in extra_rows
             ]
-            width = max(len("Lavoro"), min(72, max(len(name) for name in extra_names)))
-            lines.append(f"{'Lavoro':<{width}} | Orari EXTRA")
-            lines.append(f"{'-' * width}-+----------------")
-            for item, name in zip(extra_rows, extra_names):
-                lines.append(
-                    f"{name:<{width}} | "
-                    f"{self._format_effective_minutes(int(item.get('extra_seconds', 0)))}"
-                )
+            if self.settings.markdown_include_task_times:
+                width = max(len("Lavoro"), min(72, max(len(name) for name in extra_names)))
+                lines.append(f"{'Lavoro':<{width}} | Orari EXTRA")
+                lines.append(f"{'-' * width}-+----------------")
+                for item, name in zip(extra_rows, extra_names):
+                    lines.append(
+                        f"{name:<{width}} | "
+                        f"{self._format_effective_minutes(int(item.get('extra_seconds', 0)))}"
+                    )
+            else:
+                lines.extend(extra_names)
         else:
             lines.append("Nessun lavoro ha maturato ore EXTRA in questa giornata.")
         return "\n".join(lines)
@@ -11334,17 +11402,24 @@ except BaseException as exc:
         extra_rows = self.extra_activity_rows_for_day(day)
         lines = [f"# {format_italian_markdown_date(day)}", "", "## Lavori", ""]
         if rows:
-            lines.extend(["| Lavoro | Orari |", "|---|---:|"])
-            for item in rows:
-                name = self._activity_display_name(
-                    item.get("project", ""), item.get("text", "")
-                )
-                duration = self._format_effective_minutes(
-                    int(item.get("work_seconds", 0))
-                )
-                lines.append(
-                    f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
-                )
+            if self.settings.markdown_include_task_times:
+                lines.extend(["| Lavoro | Orari |", "|---|---:|"])
+                for item in rows:
+                    name = self._activity_display_name(
+                        item.get("project", ""), item.get("text", "")
+                    )
+                    duration = self._format_effective_minutes(
+                        int(item.get("work_seconds", 0))
+                    )
+                    lines.append(
+                        f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
+                    )
+            else:
+                for item in rows:
+                    name = self._activity_display_name(
+                        item.get("project", ""), item.get("text", "")
+                    )
+                    lines.append(f"- {self._markdown_escape(name)}")
         else:
             lines.append("Nessuna attività registrata.")
 
@@ -11431,17 +11506,24 @@ except BaseException as exc:
             ]
         )
         if extra_rows:
-            lines.extend(["| Lavoro | Orari EXTRA |", "|---|---:|"])
-            for item in extra_rows:
-                name = self._activity_display_name(
-                    item.get("project", ""), item.get("text", "")
-                )
-                duration = self._format_effective_minutes(
-                    int(item.get("extra_seconds", 0))
-                )
-                lines.append(
-                    f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
-                )
+            if self.settings.markdown_include_task_times:
+                lines.extend(["| Lavoro | Orari EXTRA |", "|---|---:|"])
+                for item in extra_rows:
+                    name = self._activity_display_name(
+                        item.get("project", ""), item.get("text", "")
+                    )
+                    duration = self._format_effective_minutes(
+                        int(item.get("extra_seconds", 0))
+                    )
+                    lines.append(
+                        f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
+                    )
+            else:
+                for item in extra_rows:
+                    name = self._activity_display_name(
+                        item.get("project", ""), item.get("text", "")
+                    )
+                    lines.append(f"- {self._markdown_escape(name)}")
         else:
             lines.append("Nessun lavoro ha maturato ore EXTRA in questa giornata.")
         return "\n".join(lines)
@@ -11500,17 +11582,25 @@ except BaseException as exc:
                     )
                 extra_rows = self.extra_activity_rows_for_day(day)
                 if extra_rows:
-                    lines.extend(["", "| Lavoro | Orari EXTRA |", "|---|---:|"])
-                    for item in extra_rows:
-                        name = self._activity_display_name(
-                            item.get("project", ""), item.get("text", "")
-                        )
-                        duration = self._format_effective_minutes(
-                            int(item.get("extra_seconds", 0))
-                        )
-                        lines.append(
-                            f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
-                        )
+                    lines.append("")
+                    if self.settings.markdown_include_task_times:
+                        lines.extend(["| Lavoro | Orari EXTRA |", "|---|---:|"])
+                        for item in extra_rows:
+                            name = self._activity_display_name(
+                                item.get("project", ""), item.get("text", "")
+                            )
+                            duration = self._format_effective_minutes(
+                                int(item.get("extra_seconds", 0))
+                            )
+                            lines.append(
+                                f"| {self._markdown_escape(name)} | {self._markdown_escape(duration)} |"
+                            )
+                    else:
+                        for item in extra_rows:
+                            name = self._activity_display_name(
+                                item.get("project", ""), item.get("text", "")
+                            )
+                            lines.append(f"- {self._markdown_escape(name)}")
                 lines.append("")
         else:
             lines.append("Nessuno straordinario o EXTRA registrato nel mese.")

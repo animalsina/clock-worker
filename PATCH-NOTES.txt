@@ -1,0 +1,16 @@
+WorkBreak Guard - Lista lavori pulita
+Data: 31 luglio 2026
+
+Modifiche:
+- riattivata la checkbox che controlla la durata accanto ai lavori nei riepiloghi;
+- la checkbox ora carica e salva realmente il valore configurato;
+- aggiunta come prima scheda del riepilogo giornaliero "Lista lavori";
+- il campo contiene solo "Progetto - Attività", una voce per riga;
+- nessuna data, intestazione, durata, tabella, bullet o sintassi Markdown;
+- aggiunto il pulsante "Copia lista lavori";
+- attività uguali ripetute durante il giorno vengono mostrate una sola volta;
+- i riepiloghi dettagliati e mensili rispettano la scelta sugli orari/durate.
+
+Verifiche eseguite:
+- compilazione Python completata senza errori;
+- test della lista con deduplicazione e assenza di orari/Markdown superato.
