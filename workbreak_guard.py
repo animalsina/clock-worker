@@ -99,6 +99,10 @@ AUTOSTART_FILE = AUTOSTART_DIR / f"{APP_ID}.desktop"
 SESSION_END_INACTIVITY_SECONDS = 20 * 60
 REGULAR_PAUSE_WORK_BLOCK_SECONDS = 2 * 60 * 60
 POST_CALL_PAUSE_PROMPT_DELAY_SECONDS = 30
+# Chiamata ancora aperta molto oltre l'obiettivo: prima di dare per abbandonata
+# la postazione si chiede conferma e si concede un margine di risposta.
+CALL_PRESENCE_CHECK_AFTER_TARGET_SECONDS = 30 * 60
+CALL_PRESENCE_RESPONSE_SECONDS = 15 * 60
 
 TIMER_END_SOUND_OPTIONS = {
     "none": "Nessun suono",
@@ -1004,10 +1008,11 @@ class CallStartWindow(Gtk.Window):
 
 
 class SlackCallDescriptionWindow(Gtk.Window):
-    def __init__(self, app: "WorkBreakApp", call_info: dict):
+    def __init__(self, app: "WorkBreakApp", call_info: dict, deferred: bool = False):
         super().__init__(title="Descrizione Call")
         self.app = app
         self.call_info = call_info
+        self.deferred = bool(deferred)
         self.set_default_size(660, 390)
         self.set_position(Gtk.WindowPosition.CENTER_ALWAYS)
         self.set_keep_above(True)
@@ -1020,7 +1025,14 @@ class SlackCallDescriptionWindow(Gtk.Window):
         outer.get_style_context().add_class("wb-card")
         self.add(outer)
 
-        title = Gtk.Label(label="Di cosa avete parlato?")
+        title = Gtk.Label(
+            label=(
+                "L’ultima volta è stata registrata una Call senza interromperla.\n"
+                "Di cosa avete parlato?"
+                if self.deferred
+                else "Di cosa avete parlato?"
+            )
+        )
         title.get_style_context().add_class("wb-title")
         title.set_line_wrap(True)
         title.set_justify(Gtk.Justification.CENTER)
@@ -1029,11 +1041,13 @@ class SlackCallDescriptionWindow(Gtk.Window):
         seconds = max(0, int(call_info.get("seconds", 0)))
         project = str(call_info.get("project", "")).strip()
         caller_name = str(call_info.get("caller_name", "")).strip()
+        start_day = str(call_info.get("start_day", "")).strip()
         info = Gtk.Label(
             label=(
                 f"Call registrata per {format_hhmmss(seconds)}"
                 + (f" con {caller_name}" if caller_name else "")
-                + (f" nel progetto {project}." if project else ".")
+                + (f" nel progetto {project}" if project else "")
+                + (f" il {start_day}." if self.deferred and start_day else ".")
                 + " La descrizione verrà usata come nome dell’attività."
             )
         )
@@ -3063,7 +3077,7 @@ class DayOffManagerWindow(Gtk.Window):
                 "Aggiungi singoli giorni o intervalli. Puoi anche autorizzare una giornata "
                 "festiva, di ferie o normalmente non lavorativa: tutte le ore svolte in quel "
                 "giorno saranno conteggiate separatamente come EXTRA. Le modifiche al calendario "
-                "saranno applicate al prossimo avvio, senza interrompere il timer corrente."
+                "sono applicate subito, senza interrompere il timer corrente."
             )
         )
         info.set_xalign(0)
@@ -3157,6 +3171,9 @@ class DayOffManagerWindow(Gtk.Window):
         persisted.custom_days_off = entries
         persisted.save()
         self.persisted_settings = persisted
+        # Il calendario è l'unica impostazione strutturale applicata subito:
+        # attendere il riavvio equivaleva a non registrare affatto le ferie.
+        self.app.apply_calendar_settings(persisted)
         if self.app.settings_window and self.app.settings_window.get_visible():
             try:
                 self.app.settings_window.edit_settings = persisted
@@ -3164,8 +3181,8 @@ class DayOffManagerWindow(Gtk.Window):
                     f"{len(persisted.custom_days_off)} date o intervalli personalizzati"
                 )
                 self.app.settings_window.save_status.set_text(
-                    "Calendario salvato. Sarà applicato al prossimo avvio senza "
-                    "interrompere il timer corrente."
+                    "Calendario salvato e applicato subito, senza interrompere "
+                    "il timer corrente."
                 )
             except Exception:
                 pass
@@ -3285,7 +3302,8 @@ class SettingsWindow(Gtk.Window):
         "afternoon_end",
         "skip_italian_holidays",
         "local_holidays",
-        "custom_days_off",
+        # custom_days_off non è più qui: ferie e giornate extra sono applicate
+        # subito da apply_calendar_settings().
     )
 
     IMMEDIATE_FIELDS = (
@@ -4271,6 +4289,8 @@ class WorkBreakApp:
         self.day_off_window: Optional[DayOffManagerWindow] = None
         self.session_end_window: Optional[ChoiceAlertWindow] = None
         self.midday_recovery_window: Optional[MiddayRecoveryWindow] = None
+        self.midday_break_window: Optional[Gtk.Window] = None
+        self.post_call_overtime_window: Optional[Gtk.Window] = None
         self.daily_close_window: Optional[ChoiceAlertWindow] = None
         self.compensation_window: Optional[DailyCompensationWindow] = None
         self.manual_pause_window: Optional[ManualPauseWindow] = None
@@ -4342,6 +4362,18 @@ class WorkBreakApp:
         self.call_pause_prompt_timeout_id = 0
         self.required_pause_after_call = False
         self.call_interrupted_break = False
+        # Controllo presenza: una Call che resta aperta molto oltre l'obiettivo
+        # può significare postazione abbandonata, non lavoro reale.
+        self.call_presence_window: Optional[Gtk.Window] = None
+        self.call_presence_prompt_at: Optional[dt.datetime] = None
+        self.call_presence_next_threshold = CALL_PRESENCE_CHECK_AFTER_TARGET_SECONDS
+        # Pausa di intermezzo scavalcata perché la Call ha superato il confine
+        # del mattino: va riproposta alla chiusura della Call.
+        self.midday_break_due_after_call = False
+        # Obiettivo giornaliero raggiunto: la proposta di chiusura va fatta una
+        # sola volta al giorno, altrimenti diventa un avviso ogni secondo.
+        self.daily_target_window: Optional[Gtk.Window] = None
+        self.daily_target_prompt_day: Optional[dt.date] = None
 
         self._setup_indicator_or_control()
         self._restore_latest_activity()
@@ -4363,6 +4395,7 @@ class WorkBreakApp:
         self._ui_watchdog_thread.start()
         self._ensure_slack_notification_monitor()
         GLib.idle_add(self._show_pending_summary_if_needed)
+        GLib.idle_add(self.show_pending_call_reports)
         signal.signal(signal.SIGINT, lambda *_: self.quit())
         signal.signal(signal.SIGTERM, lambda *_: self.quit())
         if hasattr(signal, "SIGUSR1"):
@@ -5365,9 +5398,341 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         if self.work_remaining <= 0:
             self._mark_pause_due_during_call(now)
 
+    def _mark_midday_break_due_during_call(self, now: dt.datetime) -> None:
+        """Segna la pausa di intermezzo scavalcata mentre la Call era in corso.
+
+        Durante la Call il confine di fine mattina non viene sincronizzato: senza
+        questa marcatura la pausa lunga sparirebbe senza essere mai proposta.
+        """
+        if self.midday_break_due_after_call:
+            return
+        if (
+            not self.settings.enabled
+            or self.current_session != "morning"
+            or self.current_session_date != now.date()
+            or self.day_suspended
+            or self.waiting_session_start
+            or self.in_midday_recovery
+        ):
+            return
+        if now >= self._session_boundary("morning", now.date(), end=True):
+            self.midday_break_due_after_call = True
+
+    def _show_skipped_midday_break_prompt(self, restoring: bool = False) -> None:
+        if self.midday_break_window and self.midday_break_window.get_visible():
+            self.midday_break_window.present()
+            return
+        # La pausa lunga assorbe l'eventuale pausa oraria rimasta in sospeso.
+        self.required_pause_after_call = False
+        self.call_pause_due_at = None
+        self.midday_break_window = ChoiceAlertWindow(
+            "Hai saltato la pausa di intermezzo",
+            (
+                "La Call è proseguita oltre l’orario mattutino. Vuoi iniziare "
+                "adesso la pausa di intermezzo? Durerà comunque il tempo previsto "
+                "tra fine mattina e inizio pomeriggio e non sarà conteggiata come lavoro."
+            ),
+            [
+                ("Inizia la pausa di intermezzo", self._start_midday_break_after_call),
+                ("No, continuo a lavorare", self._decline_midday_break_after_call),
+            ],
+        )
+        if not restoring:
+            self._play_timer_end_sound()
+
+    def _close_midday_break_prompt(self) -> None:
+        window = self.midday_break_window
+        self.midday_break_window = None
+        try:
+            if window:
+                window.destroy()
+        except Exception:
+            pass
+
+    def _start_midday_break_after_call(self) -> None:
+        self._close_midday_break_prompt()
+        self.midday_break_due_after_call = False
+        day = self.current_session_date or dt.date.today()
+        self._start_midday_recovery(day, 0)
+
+    def _decline_midday_break_after_call(self) -> None:
+        """Nessuna pausa lunga: il lavoro prosegue come straordinario mattutino."""
+        self._close_midday_break_prompt()
+        self.midday_break_due_after_call = False
+        self.in_overtime = True
+        self.overtime_reminder_remaining = self.settings.overtime_reminder_minutes * 60
+        self._save_runtime_state(force=True)
+        self.update_indicator_menu()
+        self._update_ui()
+
+    def _post_call_overtime_pending(self) -> bool:
+        """Vero se alla chiusura della Call risulta già superato l'obiettivo."""
+        if (
+            self.current_session is None
+            or self.day_suspended
+            or self.waiting_session_start
+            or self.waiting_daily_close_choice
+            or self.compensating_daily_balance
+            or self.in_midday_recovery
+        ):
+            return False
+        return self._call_overtime_seconds(dt.date.today()) > 0
+
+    def _show_post_call_overtime_prompt(self, restoring: bool = False) -> None:
+        if self.post_call_overtime_window and self.post_call_overtime_window.get_visible():
+            self.post_call_overtime_window.present()
+            return
+        extra = self._call_overtime_seconds(dt.date.today())
+        if extra <= 0:
+            return
+        self.post_call_overtime_window = ChoiceAlertWindow(
+            "Hai già superato l’obiettivo",
+            (
+                f"Hai lavorato {format_hhmmss(extra)} oltre l’obiettivo giornaliero. "
+                "Vuoi terminare adesso la giornata oppure continuare? "
+                "Il tempo in più resta EXTRA da godere nei giorni successivi."
+            ),
+            [
+                ("Termina adesso la giornata", self._finish_day_from_post_call_prompt),
+                ("Continuo a lavorare", self._close_post_call_overtime_prompt),
+            ],
+        )
+        if not restoring:
+            self._play_timer_end_sound()
+
+    def _close_post_call_overtime_prompt(self) -> None:
+        window = self.post_call_overtime_window
+        self.post_call_overtime_window = None
+        try:
+            if window:
+                window.destroy()
+        except Exception:
+            pass
+
+    def _finish_day_from_post_call_prompt(self) -> None:
+        self._close_post_call_overtime_prompt()
+        self.request_finish_day_early()
+
+    def _check_daily_target_reached(self, now: dt.datetime) -> None:
+        """Propone la chiusura appena l'obiettivo giornaliero è coperto.
+
+        Serve allo scenario in cui la pausa di intermezzo viene saltata: l'orario
+        di fine reale si sposta indietro e senza avviso si continuerebbe a lavorare
+        fino al termine della fascia pomeridiana.
+        """
+        day = self.current_session_date or now.date()
+        if self.daily_target_prompt_day == day:
+            return
+        if not self.day_has_regular_target(day):
+            return
+        if self.daily_remaining_seconds(day) > 0:
+            return
+        self.daily_target_prompt_day = day
+        self._show_daily_target_reached_prompt()
+
+    def _show_daily_target_reached_prompt(self, restoring: bool = False) -> None:
+        if self.daily_target_window and self.daily_target_window.get_visible():
+            self.daily_target_window.present()
+            return
+        self.daily_target_window = ChoiceAlertWindow(
+            "Obiettivo giornaliero raggiunto",
+            (
+                "Hai completato le ore previste per oggi. "
+                "Vuoi terminare adesso la giornata oppure continuare a lavorare? "
+                "Il tempo in più viene registrato come EXTRA e resta a saldo."
+            ),
+            [
+                ("Termina adesso la giornata", self._finish_day_from_target_prompt),
+                ("Continuo a lavorare", self._close_daily_target_prompt),
+            ],
+        )
+        if not restoring:
+            self._play_timer_end_sound()
+
+    def _close_daily_target_prompt(self) -> None:
+        window = self.daily_target_window
+        self.daily_target_window = None
+        try:
+            if window:
+                window.destroy()
+        except Exception:
+            pass
+
+    def _finish_day_from_target_prompt(self) -> None:
+        self._close_daily_target_prompt()
+        self.request_finish_day_early()
+
+    def _call_overtime_seconds(self, day: dt.date) -> int:
+        """Secondi già registrati oltre l'obiettivo di una giornata ordinaria."""
+        if not self.day_has_regular_target(day):
+            return 0
+        target = self._daily_target_seconds_for(day)
+        if target <= 0:
+            return 0
+        return max(0, self.daily_counted_seconds(day) - target)
+
+    def _close_call_presence_window(self) -> None:
+        window = self.call_presence_window
+        self.call_presence_window = None
+        try:
+            if window:
+                window.destroy()
+        except Exception:
+            pass
+
+    def _reset_call_presence_watch(self) -> None:
+        self._close_call_presence_window()
+        self.call_presence_prompt_at = None
+        self.call_presence_next_threshold = CALL_PRESENCE_CHECK_AFTER_TARGET_SECONDS
+
+    def _check_call_presence(self, now: dt.datetime) -> None:
+        """Verifica che dietro una Call molto lunga ci sia ancora qualcuno.
+
+        Oltre l'obiettivo giornaliero una Call mai chiusa è indistinguibile da
+        una postazione abbandonata: prima di dare per buono l'extra si chiede
+        conferma esplicita.
+        """
+        if not self.slack_call_tracking_active:
+            return
+        day = now.date()
+        if self.call_presence_prompt_at is not None:
+            waited = int((now - self.call_presence_prompt_at).total_seconds())
+            if waited >= CALL_PRESENCE_RESPONSE_SECONDS:
+                self._handle_abandoned_call(now)
+            return
+        overtime = self._call_overtime_seconds(day)
+        if overtime < self.call_presence_next_threshold:
+            return
+        self._show_call_presence_prompt(now, overtime)
+
+    def _show_call_presence_prompt(
+        self, now: dt.datetime, overtime: int, restoring: bool = False
+    ) -> None:
+        self.call_presence_prompt_at = now
+        if self.call_presence_window and self.call_presence_window.get_visible():
+            self.call_presence_window.present()
+            return
+        minutes = max(1, CALL_PRESENCE_RESPONSE_SECONDS // 60)
+        self.call_presence_window = ChoiceAlertWindow(
+            "Sei ancora lì?",
+            (
+                f"La Call è ancora aperta e hai superato l’obiettivo giornaliero "
+                f"di {format_hhmmss(overtime)}. Conferma entro {minutes} minuti: "
+                "senza risposta considero la postazione abbandonata, chiudo la Call "
+                "e registro il lavoro solo fino al completamento dell’obiettivo."
+            ),
+            [
+                ("Sì, sono qui", self._confirm_call_presence),
+                ("Chiudi la Call adesso", self._finish_call_from_presence_prompt),
+            ],
+        )
+        if not restoring:
+            self._play_timer_end_sound()
+        self._save_runtime_state(force=True)
+
+    def _confirm_call_presence(self) -> None:
+        self._close_call_presence_window()
+        self.call_presence_prompt_at = None
+        # Il prossimo controllo scatta dopo un altro blocco di sforamento.
+        self.call_presence_next_threshold = (
+            self._call_overtime_seconds(dt.date.today())
+            + CALL_PRESENCE_CHECK_AFTER_TARGET_SECONDS
+        )
+        self._save_runtime_state(force=True)
+        self._update_ui()
+
+    def _finish_call_from_presence_prompt(self) -> None:
+        self._reset_call_presence_watch()
+        self._finish_slack_call_tracking()
+
+    def _truncate_day_to_target(self, day: dt.date) -> int:
+        """Riporta la giornata all'obiettivo, stornando l'extra non confermato.
+
+        Restituisce i secondi rimossi. Serve quando la postazione risulta
+        abbandonata: quel tempo non è lavoro dimostrabile.
+        """
+        if not self.day_has_regular_target(day):
+            return 0
+        stats = self.activity_log.get("days", {}).get(day.isoformat())
+        if not isinstance(stats, dict):
+            return 0
+        if self._is_special_workday(day, stats):
+            return 0
+        target = self._daily_target_seconds_for(day)
+        work = max(0, int(stats.get("work_seconds", 0)))
+        credited = self.credited_break_for_day_seconds(day, stats)
+        excess = max(0, work + credited - target)
+        if excess <= 0:
+            return 0
+
+        stats["work_seconds"] = max(0, work - excess)
+        stats["overtime_seconds"] = max(
+            0, int(stats.get("overtime_seconds", 0)) - excess
+        )
+
+        # Storna prima dall'attività della Call, che è quella rimasta appesa.
+        activity, project = self._recording_activity()
+        remaining = excess
+        item = self._activity_total_entry(stats, activity, project, create=False)
+        if item is not None:
+            available = max(0, int(item.get("work_seconds", 0)))
+            removed = min(available, remaining)
+            item["work_seconds"] = available - removed
+            remaining -= removed
+        if remaining > 0:
+            for other in sorted(
+                (x for x in stats.get("activity_totals", []) if isinstance(x, dict)),
+                key=lambda x: str(x.get("last_used", "")),
+                reverse=True,
+            ):
+                if remaining <= 0:
+                    break
+                available = max(0, int(other.get("work_seconds", 0)))
+                removed = min(available, remaining)
+                other["work_seconds"] = available - removed
+                remaining -= removed
+
+        day_key = day.isoformat()
+        if day_key in self.slack_call_allocations:
+            self.slack_call_allocations[day_key] = max(
+                0, int(self.slack_call_allocations[day_key]) - excess
+            )
+
+        stats["credited_break_seconds"] = self.credited_break_for_day_seconds(day, stats)
+        self._normalize_extra_allocations_for_day(day)
+        self._refresh_closed_balance_delta(day)
+        self._save_activity_log()
+        return excess
+
+    def _handle_abandoned_call(self, now: dt.datetime) -> None:
+        """Nessuna risposta al controllo presenza: chiude tutto all'ottava ora."""
+        self._reset_call_presence_watch()
+        day = now.date()
+        removed = self._truncate_day_to_target(day)
+        # La descrizione non può essere raccolta adesso: viene rimandata alla
+        # prima interazione utile, come previsto per ogni Call registrata.
+        self._finish_slack_call_tracking(ask_description=False, defer_description=True)
+        self.call_cycle_hold_active = False
+        self.required_pause_after_call = False
+        self.call_pause_due_at = None
+        self._prepare_end_of_day(day, explicit=False)
+        AlertWindow(
+            "Call chiusa: postazione abbandonata",
+            (
+                "Non ho ricevuto risposta al controllo di presenza. "
+                f"Ho scartato {format_hhmmss(removed)} oltre l’obiettivo e ho chiuso "
+                "la giornata al completamento dell’orario previsto."
+            ),
+            "OK",
+        )
+
     def _schedule_post_call_pause_resolution(self) -> None:
         self._cancel_post_call_pause_timeout()
-        if self.required_pause_after_call:
+        if (
+            self.required_pause_after_call
+            or self.midday_break_due_after_call
+            or self._post_call_overtime_pending()
+        ):
             self.call_cycle_hold_active = True
             self.call_pause_prompt_timeout_id = GLib.timeout_add_seconds(
                 POST_CALL_PAUSE_PROMPT_DELAY_SECONDS,
@@ -5393,7 +5758,10 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             return False
 
         self.call_cycle_hold_active = False
-        if self.required_pause_after_call:
+        if self.midday_break_due_after_call:
+            # La pausa lunga scavalcata ha precedenza su quella oraria.
+            self._show_skipped_midday_break_prompt()
+        elif self.required_pause_after_call:
             self._show_required_pause_after_call()
         elif self.call_interrupted_break:
             # Riprende esattamente dal residuo precedente: il tempo della
@@ -5401,6 +5769,8 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             self.call_interrupted_break = False
         elif self.waiting_return:
             self._show_return_activity_prompt()
+        elif self._post_call_overtime_pending():
+            self._show_post_call_overtime_prompt()
         self._save_runtime_state(force=True)
         self._update_ui()
         return False
@@ -5431,12 +5801,26 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
                 (
                     "Scegli durata pausa",
                     lambda: self._request_regular_pause_duration("stop"),
-                )
+                ),
+                (
+                    "Annulla e continua a lavorare",
+                    self._dismiss_required_pause_after_call,
+                ),
             ],
         )
         if not restoring:
             self._play_timer_end_sound()
         self._save_runtime_state(force=True)
+
+    def _dismiss_required_pause_after_call(self) -> None:
+        """Rinuncia alla pausa maturata durante la Call e riparte con il lavoro.
+
+        La pausa non goduta semplicemente non viene abbuonata: l'obiettivo
+        giornaliero resta invariato.
+        """
+        self.required_pause_after_call = False
+        self.call_pause_due_at = None
+        self._skip_regular_break()
 
     def _start_manual_call_tracking(self) -> None:
         if self.slack_call_tracking_active:
@@ -5534,10 +5918,13 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         self._record_work_seconds(day, 1, overtime=False)
 
     def _finish_slack_call_tracking(
-        self, ask_description: Optional[bool] = None
+        self,
+        ask_description: Optional[bool] = None,
+        defer_description: bool = False,
     ) -> None:
         if not self.slack_call_tracking_active:
             return
+        self._reset_call_presence_watch()
         ended_at = self.slack_call_end_missing_wall_at or dt.datetime.now()
         call_info = {
             "id": self.slack_call_id,
@@ -5594,6 +5981,8 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             self._complete_slack_call_description(
                 None, call_info, ""
             )
+        elif defer_description:
+            self._queue_pending_call_report(call_info)
         elif should_ask_description:
             window = SlackCallDescriptionWindow(self, call_info)
             self.slack_call_description_windows.append(window)
@@ -5603,6 +5992,51 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             )
         self._update_ui()
 
+    def _queue_pending_call_report(self, call_info: dict) -> None:
+        """Rimanda la richiesta della descrizione alla prima interazione utile."""
+        pending = self.activity_log.setdefault("pending_call_reports", [])
+        if not isinstance(pending, list):
+            pending = []
+            self.activity_log["pending_call_reports"] = pending
+        call_id = str(call_info.get("id", ""))
+        if any(
+            isinstance(item, dict) and str(item.get("id", "")) == call_id
+            for item in pending
+        ):
+            return
+        pending.append(dict(call_info))
+        self._save_activity_log()
+
+    def _drop_pending_call_report(self, call_info: dict) -> None:
+        pending = self.activity_log.get("pending_call_reports")
+        if not isinstance(pending, list):
+            return
+        call_id = str(call_info.get("id", ""))
+        remaining = [
+            item
+            for item in pending
+            if not (isinstance(item, dict) and str(item.get("id", "")) == call_id)
+        ]
+        if len(remaining) != len(pending):
+            self.activity_log["pending_call_reports"] = remaining
+            self._save_activity_log()
+
+    def show_pending_call_reports(self) -> bool:
+        """Mostra le descrizioni arretrate delle Call chiuse d'ufficio."""
+        pending = self.activity_log.get("pending_call_reports")
+        if not isinstance(pending, list) or not pending:
+            return False
+        if self.slack_call_description_windows:
+            return False
+        call_info = next(
+            (item for item in pending if isinstance(item, dict)), None
+        )
+        if call_info is None:
+            return False
+        window = SlackCallDescriptionWindow(self, dict(call_info), deferred=True)
+        self.slack_call_description_windows.append(window)
+        return False
+
     def _complete_slack_call_description(
         self,
         window: Optional[SlackCallDescriptionWindow],
@@ -5611,6 +6045,7 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
     ) -> bool:
         if window in self.slack_call_description_windows:
             self.slack_call_description_windows.remove(window)
+        self._drop_pending_call_report(call_info)
         manual_mode = bool(
             call_info.get("manual_mode")
             or call_info.get("call_source") == "manual"
@@ -5853,6 +6288,11 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         menu.append(pause_item)
 
         overtime_flow_active = bool(self.in_overtime or self.waiting_session_end)
+        if not overtime_flow_active and self.midday_break_available():
+            midday_item = Gtk.MenuItem(label="Inizia la pausa di intermezzo adesso")
+            midday_item.connect("activate", lambda *_: self.request_midday_break_now())
+            menu.append(midday_item)
+
         if overtime_flow_active:
             overtime_stop = Gtk.MenuItem(label=self.overtime_stop_action_label())
             overtime_stop.connect(
@@ -7457,16 +7897,33 @@ except BaseException as exc:
             return
         self.day_off_window = DayOffManagerWindow(self)
 
+    def apply_calendar_settings(self, persisted: "Settings") -> None:
+        """Rende subito operative ferie, festività e giornate extra salvate su disco.
+
+        Il calendario è l'unica impostazione strutturale che non può attendere il
+        riavvio: se marco oggi come ferie devo vedere subito le ore diventare EXTRA.
+        """
+        self.settings.custom_days_off = [dict(item) for item in persisted.custom_days_off]
+        self.calendar_settings_changed()
+
     def calendar_settings_changed(self) -> None:
-        now = dt.datetime.now()
-        if self.day_off_reason(now.date()):
+        """Riallinea log e interfaccia dopo una modifica a caldo del calendario.
+
+        Non azzera mai la giornata in corso: il tempo già registrato resta valido
+        e viene semplicemente riclassificato come EXTRA (o come ordinario).
+        """
+        days = self.activity_log.get("days", {})
+        changed = False
+        for day_key in list(days):
+            try:
+                day = dt.date.fromisoformat(day_key)
+            except Exception:
+                continue
+            if self._sync_special_workday_flag(day, days.get(day_key)):
+                changed = True
+        if changed:
+            self._recalculate_pause_credits()
             self._save_activity_log()
-            self._clear_runtime_state()
-            self._reset_runtime_state()
-            self.current_session = None
-            self.current_session_date = None
-        else:
-            self._sync_session(now)
         self.update_indicator_menu()
         self._update_ui()
         if self.settings_window and self.settings_window.get_visible():
@@ -7855,6 +8312,9 @@ except BaseException as exc:
         )
 
     def _begin_manual_work(self, activity: str, project: str) -> None:
+        # Prima azione reale al PC: è il momento previsto per recuperare la
+        # descrizione di una Call chiusa d'ufficio.
+        GLib.idle_add(self.show_pending_call_reports)
         now = dt.datetime.now()
         session = self.pending_manual_session or self._manual_session_for_now(now)
         self.activity_window = None
@@ -7940,6 +8400,35 @@ except BaseException as exc:
         self._save_runtime_state(force=True)
         self.update_indicator_menu()
         self._update_ui()
+
+    def midday_break_available(self) -> bool:
+        """Vero nella fascia tra fine mattina e inizio pomeriggio, straordinari inclusi."""
+        if (
+            self.current_session != "morning"
+            or self.day_suspended
+            or self.waiting_session_start
+            or self.in_midday_recovery
+            or self.compensating_daily_balance
+            or self.waiting_daily_close_choice
+            or self.slack_call_tracking_active
+        ):
+            return False
+        day = self.current_session_date or dt.date.today()
+        return dt.datetime.now() >= self._session_boundary("morning", day, end=True)
+
+    def request_midday_break_now(self) -> None:
+        """Avvia la pausa di intermezzo quando lo decide l'utente, non solo alle 13:00."""
+        if not self.midday_break_available():
+            AlertWindow(
+                "Pausa di intermezzo non disponibile",
+                "Puoi avviarla solo dopo la fine dell’orario mattutino, "
+                "mentre la mattina è ancora in corso.",
+                "OK",
+            )
+            return
+        self._close_midday_break_prompt()
+        self.midday_break_due_after_call = False
+        self._finish_session_end(explicit=True)
 
     def resume_work_now(self) -> None:
         if self.day_suspended:
@@ -8134,6 +8623,12 @@ except BaseException as exc:
         self.call_pause_due_at = None
         self.required_pause_after_call = False
         self.call_interrupted_break = False
+        self._reset_call_presence_watch()
+        self.midday_break_due_after_call = False
+        self._close_midday_break_prompt()
+        self._close_post_call_overtime_prompt()
+        self._close_daily_target_prompt()
+        self.daily_target_prompt_day = None
         for window in [
             self.warning_window,
             self.grace_choice_window,
@@ -8243,6 +8738,20 @@ except BaseException as exc:
             "call_pause_due_at": (
                 self.call_pause_due_at.isoformat(timespec="seconds")
                 if self.call_pause_due_at
+                else ""
+            ),
+            "call_presence_prompt_at": (
+                self.call_presence_prompt_at.isoformat(timespec="seconds")
+                if self.call_presence_prompt_at
+                else ""
+            ),
+            "call_presence_next_threshold": max(
+                0, int(self.call_presence_next_threshold)
+            ),
+            "midday_break_due_after_call": bool(self.midday_break_due_after_call),
+            "daily_target_prompt_day": (
+                self.daily_target_prompt_day.isoformat()
+                if self.daily_target_prompt_day
                 else ""
             ),
             "activity": self.current_activity,
@@ -8552,6 +9061,30 @@ except BaseException as exc:
             )
         except Exception:
             self.call_pause_due_at = None
+        try:
+            presence_text = str(raw.get("call_presence_prompt_at", "")).strip()
+            self.call_presence_prompt_at = (
+                dt.datetime.fromisoformat(presence_text) if presence_text else None
+            )
+        except Exception:
+            self.call_presence_prompt_at = None
+        self.call_presence_next_threshold = self._safe_runtime_seconds(
+            raw.get(
+                "call_presence_next_threshold",
+                CALL_PRESENCE_CHECK_AFTER_TARGET_SECONDS,
+            ),
+            7 * 86400,
+        ) or CALL_PRESENCE_CHECK_AFTER_TARGET_SECONDS
+        self.midday_break_due_after_call = bool(
+            raw.get("midday_break_due_after_call", False)
+        )
+        try:
+            prompt_day = str(raw.get("daily_target_prompt_day", "") or "")
+            self.daily_target_prompt_day = (
+                dt.date.fromisoformat(prompt_day) if prompt_day else None
+            )
+        except Exception:
+            self.daily_target_prompt_day = None
 
         self.waiting_session_start = phase == "waiting_session_start"
         self.waiting_grace_choice = phase == "waiting_grace_choice"
@@ -8583,6 +9116,8 @@ except BaseException as exc:
             return False
         if self.day_suspended:
             self.update_indicator_menu()
+        elif self.midday_break_due_after_call:
+            self._show_skipped_midday_break_prompt(restoring=True)
         elif self.compensating_daily_balance:
             self._show_daily_compensation_window()
         elif self.waiting_daily_close_choice:
@@ -8645,6 +9180,8 @@ except BaseException as exc:
             ):
                 self._record_slack_call_independent_second(now.date())
                 self._advance_cycle_during_call(now)
+                self._mark_midday_break_due_during_call(now)
+                self._check_call_presence(now)
             self.clock.hide()
             self._save_runtime_state()
             self._update_ui()
@@ -8802,6 +9339,7 @@ except BaseException as exc:
 
         self.work_remaining = max(0, self.work_remaining - 1)
         self._record_active_work_second(now)
+        self._check_daily_target_reached(now)
         if self.work_remaining <= 0:
             self.resume_preserves_cycle = False
             self._show_grace_choice()
@@ -9368,6 +9906,7 @@ except BaseException as exc:
         self._update_ui()
 
     def _begin_session(self, activity: str, project: str) -> None:
+        GLib.idle_add(self.show_pending_call_reports)
         self.session_window = None
         self.waiting_session_start = False
         self.manual_schedule_override = False
@@ -9856,6 +10395,8 @@ except BaseException as exc:
             previous_schema = 0
         raw["schema_version"] = 6
         raw.setdefault("days", {})
+        if not isinstance(raw.get("pending_call_reports"), list):
+            raw["pending_call_reports"] = []
         if not isinstance(raw.get("balance_settlements"), dict):
             raw["balance_settlements"] = {}
         try:
@@ -10167,6 +10708,43 @@ except BaseException as exc:
         if stored:
             return stored
         return self._base_nonworking_reason(day) or "Giornata non lavorativa"
+
+    def _sync_special_workday_flag(
+        self,
+        day: dt.date,
+        stats: Optional[dict] = None,
+        has_work: Optional[bool] = None,
+    ) -> bool:
+        """Fissa nel log la natura EXTRA di una giornata lavorata fuori calendario.
+
+        Senza questo salvataggio la classificazione resterebbe derivata dalle
+        impostazioni correnti e cambiare ferie o giorni attivi riscriverebbe
+        retroattivamente il passato.
+        """
+        if stats is None:
+            stats = self.activity_log.get("days", {}).get(day.isoformat())
+        if not isinstance(stats, dict):
+            return False
+        worked = (
+            bool(has_work)
+            if has_work is not None
+            else max(0, int(stats.get("work_seconds", 0))) > 0
+        )
+        reason = self.special_workday_reason(day) or self._base_nonworking_reason(day)
+        marked = bool(stats.get("special_workday", False))
+        if not worked or not reason:
+            # Giornata tornata ordinaria (o mai lavorata): la marcatura non vale più.
+            if marked and not reason:
+                stats["special_workday"] = False
+                stats["special_workday_label"] = ""
+                return True
+            return False
+        label = str(stats.get("special_workday_label", "")).strip()
+        if marked and label:
+            return False
+        stats["special_workday"] = True
+        stats["special_workday_label"] = reason
+        return True
 
     def regular_pause_credit_per_break_seconds(self) -> int:
         """Massimo configurato che una singola pausa ciclica può abbuonare."""
@@ -10707,6 +11285,9 @@ except BaseException as exc:
             return
         stats = self._stats_for(day)
         self._ensure_target_snapshot(day, stats)
+        # La natura EXTRA va fissata prima di calcolare l'incremento, altrimenti
+        # il primo secondo di un giorno festivo verrebbe attribuito come ordinario.
+        self._sync_special_workday_flag(day, stats, has_work=True)
         before_work = max(0, int(stats.get("work_seconds", 0)))
         after_work = before_work + seconds
         extra_added = self._incremental_extra_seconds(

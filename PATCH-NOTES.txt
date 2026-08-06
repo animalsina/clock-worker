@@ -1,16 +1,33 @@
-WorkBreak Guard - Lista lavori pulita
-Data: 31 luglio 2026
+WorkBreak Guard - Allineamento ai comportamenti attesi
+Data: 6 agosto 2026
 
 Modifiche:
-- riattivata la checkbox che controlla la durata accanto ai lavori nei riepiloghi;
-- la checkbox ora carica e salva realmente il valore configurato;
-- aggiunta come prima scheda del riepilogo giornaliero "Lista lavori";
-- il campo contiene solo "Progetto - Attività", una voce per riga;
-- nessuna data, intestazione, durata, tabella, bullet o sintassi Markdown;
-- aggiunto il pulsante "Copia lista lavori";
-- attività uguali ripetute durante il giorno vengono mostrate una sola volta;
-- i riepiloghi dettagliati e mensili rispettano la scelta sugli orari/durate.
+- ferie, festività e giornate EXTRA sono applicate subito al salvataggio, senza
+  riavvio e senza interrompere il timer in corso;
+- la natura EXTRA di una giornata lavorata viene salvata nel log al primo secondo
+  registrato, così le modifiche al calendario non riscrivono il passato;
+- una Call aperta oltre 30 minuti dall'obiettivo apre la richiesta "Sei ancora
+  lì?"; senza risposta entro 15 minuti la giornata viene riportata all'obiettivo,
+  la Call chiusa e la descrizione rinviata al primo avvio utile;
+- la descrizione rinviata viene conservata e riproposta indicando il giorno di
+  riferimento;
+- alla chiusura di una Call vengono valutati in ordine la pausa di intermezzo
+  scavalcata, la pausa ciclica maturata, il rientro da pausa interrotta e la
+  proposta di chiusura per obiettivo già superato;
+- il prompt della pausa maturata durante la Call ha ora il pulsante "Annulla e
+  continua a lavorare";
+- nuova voce di menu "Inizia la pausa di intermezzo adesso", disponibile dalla
+  fine dell'orario mattutino in poi;
+- al raggiungimento dell'obiettivo giornaliero viene proposto di terminare la
+  giornata oppure di continuare, una sola volta al giorno;
+- allineata la documentazione della formula del plafond pause: 10 minuti per ogni
+  blocco iniziato di 2 ore più 20 minuti di abbuono giornaliero, 60 minuti a 8 ore.
 
 Verifiche eseguite:
 - compilazione Python completata senza errori;
-- test della lista con deduplicazione e assenza di orari/Markdown superato.
+- suite di test: python3 -m unittest discover -s tests -v (25 test, tutti superati).
+
+- risolto il conflitto di merge preesistente in README.md: i due lati non erano
+  alternativi, quindi sono stati uniti la clausola sull'uso commerciale, i
+  riferimenti ad AUTHORS.md e NOTICE e la sezione sul rilevamento chiamate Slack,
+  che ora precede la Licenza in chiusura di documento.

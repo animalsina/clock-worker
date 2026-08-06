@@ -235,6 +235,12 @@ Il tempo negativo resta pausa effettiva e aumenta il deficit.
 
 Il recupero può essere interrotto con **Interrompi e ricomincia a lavorare**. In questo caso la sessione pomeridiana viene avviata immediatamente.
 
+### Avvio manuale della pausa di intermezzo
+
+Dalla fine dell’orario mattutino in poi, la voce di menu **Inizia la pausa di intermezzo adesso** consente di far partire il recupero in qualsiasi momento della fascia, senza attendere il prompt automatico.
+
+Se la pausa viene scavalcata perché una Call ha superato il confine del mattino, alla chiusura della Call viene riproposta.
+
 ---
 
 ## Obiettivo giornaliero e saldo ore
@@ -254,6 +260,12 @@ Non vengono considerate:
 - pause oltre il plafond;
 - tempo trascorso con il programma chiuso;
 - tempo non confermato dopo la fine della fascia.
+
+### Proposta di chiusura al raggiungimento dell’obiettivo
+
+Appena lavoro effettivo e quota abbuonata coprono l’obiettivo, viene proposto di **terminare adesso la giornata** oppure di continuare.
+
+Serve soprattutto quando la pausa di intermezzo viene saltata: l’orario di fine reale si sposta indietro e senza avviso si continuerebbe a lavorare fino al termine della fascia pomeridiana. La proposta compare una sola volta al giorno; scegliendo di continuare, il tempo in più viene registrato come EXTRA e resta a saldo.
 
 Il saldo viene mantenuto tra le giornate lavorative:
 
@@ -479,6 +491,10 @@ La finestra **Ferie, festività e giornate EXTRA** permette di aggiungere:
 - una descrizione personalizzata.
 
 Le date inserite possono essere modificate o eliminate.
+
+Le modifiche al calendario sono **applicate subito**, senza riavviare il programma e senza interrompere il timer in corso: il tempo già registrato resta valido e viene semplicemente riclassificato come EXTRA quando la giornata diventa non lavorativa.
+
+La classificazione EXTRA di una giornata lavorata viene salvata nel log al primo secondo registrato, così una modifica successiva al calendario non riscrive retroattivamente le giornate passate.
 
 ---
 
@@ -786,18 +802,35 @@ La procedura rimuove anche l’avvio automatico e la scorciatoia GNOME registrat
 
 ---
 
-## Licenza
+## Chiamate molto lunghe e postazione abbandonata
 
-Copyright © 2026 **Giuseppe Mazzullo**  
-Contatto: **info@animalsina.work**
+Una chiamata che resta aperta ben oltre l’obiettivo giornaliero non è necessariamente lavoro reale: può significare che la postazione è stata lasciata senza chiudere la chiamata.
 
-WorkBreak Guard è distribuito secondo i termini della **PolyForm Noncommercial License 1.0.0**.
+Quando il tempo registrato supera l’obiettivo di 30 minuti, compare la richiesta **Sei ancora lì?**. Se non arriva risposta entro 15 minuti, WorkBreak Guard:
 
-Sono consentiti uso, modifica e redistribuzione per finalità non commerciali, nel rispetto del file [`LICENSE`](LICENSE) e degli avvisi di copyright.
+- riporta la giornata all’obiettivo, stornando il tempo non confermato;
+- chiude la chiamata;
+- prepara la chiusura della giornata;
+- rinvia la richiesta della descrizione, che viene riproposta al primo avvio utile con l’indicazione del giorno di riferimento.
 
-<<<<<<< HEAD
-I riferimenti dell’autore e la firma sono disponibili anche in [`AUTHORS.md`](AUTHORS.md) e [`NOTICE`](NOTICE).
+Al termine di una chiamata, prima di riprendere il ciclo ordinario vengono valutati in ordine:
 
+1. la pausa di intermezzo scavalcata dalla chiamata;
+2. la pausa ciclica maturata durante la chiamata, che può essere avviata scegliendone la durata oppure annullata con **Annulla e continua a lavorare**;
+3. la conferma del rientro dopo una pausa interrotta dalla chiamata;
+4. la proposta di chiusura se l’obiettivo giornaliero risulta già superato.
+
+---
+
+## Test
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+I test coprono le regole di calendario, la classificazione EXTRA, il plafond delle pause, lo storno della giornata e le condizioni delle nuove proposte automatiche. Non richiedono un server grafico attivo.
+
+---
 
 ## Rilevamento chiamate Slack su Wayland
 
@@ -815,11 +848,21 @@ Impostazioni disponibili:
 - pulsante di verifica immediata del rilevamento.
 
 Dipendenze consigliate: `pulseaudio-utils` per `pactl`; `pipewire-bin` fornisce `pw-dump` come fallback.
-=======
+
+---
+
+## Licenza
+
+Copyright © 2026 **Giuseppe Mazzullo**  
+Contatto: **info@animalsina.work**
+
+WorkBreak Guard è distribuito secondo i termini della **PolyForm Noncommercial License 1.0.0**.
+
+Sono consentiti uso, modifica e redistribuzione per finalità non commerciali, nel rispetto del file [`LICENSE`](LICENSE) e degli avvisi di copyright.
+
 Qualsiasi utilizzo commerciale richiede un’autorizzazione scritta separata dell’autore.
 
-Ulteriori riferimenti sono disponibili in:
+I riferimenti dell’autore e la firma sono disponibili anche in:
 
 - [`AUTHORS.md`](AUTHORS.md)
 - [`NOTICE`](NOTICE)
->>>>>>> fd9e63a066e7a5249316d6588de4d8b4a502f918
