@@ -395,7 +395,16 @@ def write_private_json(path: Path, payload: object, *, compact: bool = True) -> 
         temp.unlink(missing_ok=True)
 
 
-def apply_restore_journal(data: dict) -> None:
+def sync_directory(path: Path) -> None:
+    """Persist directory entries for the local restore transaction."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def apply_restore_journal(data: dict, *, clear: bool = True) -> None:
     """Replay a prepared restore; leave the journal on any failure."""
     if (not isinstance(data, dict)
             or set(data) != {"settings.json", "activity-log.json", "runtime-state.json"}
@@ -411,7 +420,10 @@ def apply_restore_journal(data: dict) -> None:
         RUNTIME_STATE_FILE.unlink(missing_ok=True)
     else:
         write_private_json(RUNTIME_STATE_FILE, data["runtime-state.json"])
-    RESTORE_JOURNAL_FILE.unlink()
+    sync_directory(RESTORE_JOURNAL_FILE.parent)
+    if clear:
+        RESTORE_JOURNAL_FILE.unlink()
+        sync_directory(RESTORE_JOURNAL_FILE.parent)
 
 
 def recover_pending_restore() -> bool:
@@ -4068,6 +4080,8 @@ class SettingsWindow(Gtk.Window):
         return row + 1
 
     def _save(self, *_args) -> None:
+        if getattr(self.app, "_restored_data_pending_restart", False):
+            return
         # Costruisce una copia destinata al file di configurazione senza
         # modificare la configurazione strutturale usata dal timer corrente.
         current = self.app.settings
@@ -6453,6 +6467,8 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
 
     def _update_persisted_backup_settings(self, **values: object) -> Settings:
         pending = Settings.load()
+        if getattr(self, "_restored_data_pending_restart", False):
+            return pending
         for key, value in values.items():
             if hasattr(pending, key):
                 setattr(pending, key, value)
@@ -7801,9 +7817,11 @@ except BaseException as exc:
                        "activity-log.json": activity,
                        "runtime-state.json": data.get("runtime-state.json")}
         write_private_json(RESTORE_JOURNAL_FILE, transaction)
-        # Freeze immediately: if interrupted, startup will replay the journal.
+        # Keep the journal until the replacement process starts. Even if an
+        # old dialog writes stale settings, startup will replay the restore.
         self._restored_data_pending_restart = True
-        apply_restore_journal(transaction)
+        sync_directory(RESTORE_JOURNAL_FILE.parent)
+        apply_restore_journal(transaction, clear=False)
         self.activity_log = self._load_activity_log()
         self._refresh_google_backup_settings_ui()
         return safety_path
