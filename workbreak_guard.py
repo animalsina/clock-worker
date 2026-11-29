@@ -11064,6 +11064,13 @@ except BaseException as exc:
             stats["weekly_target_seconds"] = weekly_target
         if overwrite or "active_days_snapshot" not in stats:
             stats["active_days_snapshot"] = list(self.settings.active_days)
+        if overwrite or not (stats.get("day_closed") and day < dt.date.today()):
+            for key, value in (
+                ("regular_pause_credit_minutes_snapshot", self.settings.regular_pause_credit_minutes),
+                ("daily_pause_extra_credit_minutes_snapshot", self.settings.daily_pause_extra_credit_minutes),
+            ):
+                if overwrite or key not in stats:
+                    stats[key] = value
         return stats
 
     def _daily_target_seconds_for(self, day: dt.date) -> int:
@@ -11085,6 +11092,8 @@ except BaseException as exc:
 
     def _is_special_workday(self, day: dt.date, stats: Optional[dict] = None) -> bool:
         stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        if stats.get("day_closed") and day < dt.date.today() and "regular_target_at_close" in stats:
+            return not bool(stats["regular_target_at_close"]) and int(stats.get("work_seconds", 0)) > 0
         if bool(stats.get("special_workday", False)):
             return True
         return bool(self._base_nonworking_reason(day)) and int(stats.get("work_seconds", 0)) > 0
@@ -11111,6 +11120,8 @@ except BaseException as exc:
         if stats is None:
             stats = self.activity_log.get("days", {}).get(day.isoformat())
         if not isinstance(stats, dict):
+            return False
+        if stats.get("day_closed") and day < dt.date.today():
             return False
         worked = (
             bool(has_work)
@@ -11143,7 +11154,9 @@ except BaseException as exc:
         """Quota ordinaria maturata: valore configurato per ogni blocco iniziato di 2 ore."""
         stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
         work = max(0, int(stats.get("work_seconds", 0)))
-        credit_per_block = self.regular_pause_credit_per_break_seconds()
+        credit_per_block = 60 * clamp_int(
+            stats.get("regular_pause_credit_minutes_snapshot", self.settings.regular_pause_credit_minutes), 0, 60
+        )
         if work <= 0 or credit_per_block <= 0:
             return 0
         blocks = max(
@@ -11162,7 +11175,9 @@ except BaseException as exc:
         if work <= 0:
             return 0
         base = self.regular_pause_base_credit_limit_seconds(day, stats)
-        extra = max(0, int(self.settings.daily_pause_extra_credit_minutes)) * 60
+        extra = 60 * clamp_int(
+            stats.get("daily_pause_extra_credit_minutes_snapshot", self.settings.daily_pause_extra_credit_minutes), 0, 240
+        )
         return base + extra
 
     def credited_break_for_day_seconds(
@@ -11170,6 +11185,11 @@ except BaseException as exc:
     ) -> int:
         stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
         stored = max(0, int(stats.get("credited_break_seconds", 0)))
+        # Legacy closed days lack the historical rate. Do not invent it or
+        # silently recalculate the credit with today's settings.
+        if (stats.get("day_closed") and day < dt.date.today()
+                and "regular_pause_credit_minutes_snapshot" not in stats):
+            return stored
         eligible = max(
             stored,
             max(0, int(stats.get("regular_break_eligible_seconds", stored))),
@@ -11196,6 +11216,8 @@ except BaseException as exc:
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
+                continue
+            if stats.get("day_closed") and day < dt.date.today():
                 continue
             before = max(0, int(stats.get("credited_break_seconds", 0)))
             after = self.credited_break_for_day_seconds(day, stats)
@@ -11357,6 +11379,7 @@ except BaseException as exc:
     def _finalize_balance_day(self, day: dt.date, choice: str) -> None:
         stats = self._stats_for(day)
         self._ensure_target_snapshot(day, stats)
+        stats["regular_target_at_close"] = self.day_has_regular_target(day)
         stats["day_closed"] = True
         stats["close_choice"] = choice
         stats["balance_delta_seconds"] = self._daily_balance_delta_now(day)
@@ -11385,6 +11408,7 @@ except BaseException as exc:
             has_data = int(stats.get("work_seconds", 0)) + int(stats.get("break_seconds", 0)) > 0
             if has_data and not bool(stats.get("day_closed", False)):
                 self._ensure_target_snapshot(day, stats)
+                stats["regular_target_at_close"] = self.day_has_regular_target(day)
                 stats["day_closed"] = True
                 stats["close_choice"] = "Chiusura automatica al riavvio"
                 stats["balance_delta_seconds"] = self._daily_balance_delta_now(day)
@@ -11393,6 +11417,9 @@ except BaseException as exc:
             self._save_activity_log()
 
     def day_has_regular_target(self, day: dt.date) -> bool:
+        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        if stats.get("day_closed") and day < dt.date.today() and "regular_target_at_close" in stats:
+            return bool(stats["regular_target_at_close"])
         return day.weekday() in self.settings.active_days and self._base_nonworking_reason(day) is None
 
     def daily_remaining_seconds(self, day: dt.date) -> int:
