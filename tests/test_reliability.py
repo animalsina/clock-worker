@@ -585,5 +585,36 @@ class InstanceLockTests(unittest.TestCase):
                     os.close(fd)
 
 
+
+class SlackSuspendTests(unittest.TestCase):
+    def test_audio_failure_clears_unconfirmed_absence(self):
+        app = make_app(slack_call_stream_present=False,
+                       slack_call_end_missing_since=10.0,
+                       slack_call_end_missing_wall_at=dt.datetime(2026, 11, 27, 10),
+                       slack_call_tracking_active=True)
+        app.settings.slack_call_tracking_enabled = True
+        app._apply_slack_call_detection(False, "Rilevamento non riuscito: timeout")
+        self.assertIsNone(app.slack_call_end_missing_since)
+        self.assertIsNone(app.slack_call_end_missing_wall_at)
+        self.assertTrue(app.slack_call_tracking_active)
+
+    def test_sleep_does_not_consume_call_presence_confirmation_time(self):
+        from unittest.mock import Mock
+        app = make_app(_restored_data_pending_restart=False,
+                       slack_call_end_missing_since=None,
+                       call_presence_prompt_at=dt.datetime(2026, 11, 27, 9, 55))
+        app._checkpoint_before_sleep = Mock()
+        app._acquire_sleep_inhibitor = Mock()
+        signal = lambda sleeping: app._on_prepare_for_sleep(
+            None, None, None, None, None, wg.GLib.Variant("(b)", (sleeping,)))
+        # Preserve real datetime class for other code; fake only the start timestamp.
+        signal(True)
+        app._sleep_started_wall = dt.datetime.now() - dt.timedelta(hours=2)
+        signal(False)
+        self.assertAlmostEqual((app.call_presence_prompt_at -
+                                dt.datetime(2026, 11, 27, 9, 55)).total_seconds(),
+                               7200, delta=1)
+
+
 if __name__ == "__main__":
     unittest.main()
