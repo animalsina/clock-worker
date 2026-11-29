@@ -42,6 +42,7 @@ import datetime as dt
 import atexit
 import copy
 import fcntl
+import hashlib
 import html
 import json
 import math
@@ -418,6 +419,59 @@ def sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def archived_day_path(digest: str) -> Path:
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Identificativo archivio non valido")
+    return CONFIG_DIR / "history-archive" / (digest + ".json")
+
+
+def store_archived_day(stats: dict) -> str:
+    encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    path = archived_day_path(digest)
+    if not path.exists():
+        write_private_json(path, stats)
+        sync_directory(path.parent)
+        sync_directory(CONFIG_DIR)
+    return digest
+
+
+def load_archived_day(digest: str) -> dict:
+    stats = json.loads(archived_day_path(digest).read_text(encoding="utf-8"))
+    if not isinstance(stats, dict):
+        raise ValueError("Giornata archiviata non valida")
+    encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != digest:
+        raise ValueError("Integrità archivio non valida")
+    return stats
+
+
+def portable_activity_log(log: dict) -> dict:
+    """Include old details in a portable backup without mutating live state."""
+    result = dict(log)
+    index = result.pop("archived_day_index", {})
+    if index:
+        result["archived_days"] = {key: load_archived_day(digest) for key, digest in index.items()}
+    return result
+
+
+def materialize_activity_archive(log: dict) -> dict:
+    """Convert portable archive contents to immutable local files before publishing."""
+    result = dict(log)
+    archived = result.pop("archived_days", {})
+    if not isinstance(archived, dict):
+        raise ValueError("Archivio storico non valido")
+    index = dict(result.get("archived_day_index", {}))
+    for key, stats in archived.items():
+        dt.date.fromisoformat(key)
+        if not isinstance(stats, dict):
+            raise ValueError("Giornata archiviata non valida")
+        index[key] = store_archived_day(stats)
+    if index:
+        result["archived_day_index"] = index
+    return result
+
+
 def apply_restore_journal(data: dict, *, clear: bool = True) -> None:
     """Replay a prepared restore; leave the journal on any failure."""
     if (not isinstance(data, dict)
@@ -428,8 +482,9 @@ def apply_restore_journal(data: dict, *, clear: bool = True) -> None:
             or (data["runtime-state.json"] is not None
                 and not isinstance(data["runtime-state.json"], dict))):
         raise ValueError("Journal di ripristino non valido")
+    activity = materialize_activity_archive(data["activity-log.json"])
     write_private_json(CONFIG_FILE, data["settings.json"], compact=False)
-    write_private_json(ACTIVITY_LOG_FILE, data["activity-log.json"])
+    write_private_json(ACTIVITY_LOG_FILE, activity)
     if data["runtime-state.json"] is None:
         RUNTIME_STATE_FILE.unlink(missing_ok=True)
     else:
@@ -7615,6 +7670,7 @@ except BaseException as exc:
             schedule_key = "" if manual else self._current_backup_schedule_key(
                 dt.datetime.fromisoformat(payload["created_at"]), settings
             )
+            payload["data"]["activity-log.json"] = portable_activity_log(payload["data"]["activity-log.json"])
             timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             filename = f"workbreak-guard-backup-{timestamp}.json"
             with tempfile.NamedTemporaryFile(
@@ -7846,7 +7902,10 @@ except BaseException as exc:
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError("runtime-state.json non valido")
         if activity is not None:
-            for key, stats in activity["days"].items():
+            archived = activity.get("archived_days", {})
+            if not isinstance(archived, dict) or activity.get("archived_day_index"):
+                raise ValueError("Il backup deve contenere i dati storici, non riferimenti locali")
+            for key, stats in list(activity["days"].items()) + list(archived.items()):
                 dt.date.fromisoformat(key)
                 if not isinstance(stats, dict):
                     raise ValueError("Giornata del backup non valida")
@@ -7870,7 +7929,7 @@ except BaseException as exc:
         payload = self._build_backup_payload("pre-restore-safety")
         # Restore is invoked on the GTK thread: preserve the latest in-memory
         # seconds, not only the last periodic checkpoint on disk.
-        payload["data"]["activity-log.json"] = copy.deepcopy(self.activity_log)
+        payload["data"]["activity-log.json"] = portable_activity_log(clone_json_tree(self.activity_log))
         payload["data"]["runtime-state.json"] = self._runtime_state_payload()
         filename = (
             "workbreak-guard-before-restore-"
@@ -10850,6 +10909,8 @@ except BaseException as exc:
             previous_schema = 0
         raw["schema_version"] = 6
         raw.setdefault("days", {})
+        if not isinstance(raw.get("archived_day_index"), dict):
+            raw["archived_day_index"] = {}
         if not isinstance(raw.get("archived_balance_deltas"), dict):
             raw["archived_balance_deltas"] = {}
         if not isinstance(raw.get("pending_call_reports"), list):
@@ -10971,11 +11032,15 @@ except BaseException as exc:
                 # Never discard an unclosed day whose balance is not finalized.
                 if not isinstance(stats, dict) or not stats.get("day_closed"):
                     continue
+                try:
+                    digest = store_archived_day(stats)
+                except (OSError, ValueError, TypeError) as exc:
+                    print(f"Archivio storico non salvato: {exc}", file=sys.stderr)
+                    continue
+                self.activity_log.setdefault("archived_day_index", {})[key] = digest
                 archived[key] = self._stored_balance_delta(day)
                 days.pop(key)
-        for stats in days.values():
-            if isinstance(stats, dict) and isinstance(stats.get("activities"), list) and len(stats["activities"]) > 500:
-                del stats["activities"][:-500]
+        # Do not truncate event details; old closed days move to disk.
 
     def _write_activity_generation(self, generation: int) -> None:
         try:
@@ -13267,6 +13332,19 @@ def main() -> int:
     if "--status-autostart" in sys.argv:
         print("enabled" if is_autostart_enabled() else "disabled")
         return 0
+    if "--export-archived-day" in sys.argv:
+        try:
+            key = sys.argv[sys.argv.index("--export-archived-day") + 1]
+            dt.date.fromisoformat(key)
+            log = json.loads(ACTIVITY_LOG_FILE.read_text(encoding="utf-8"))
+            stats = log.get("days", {}).get(key)
+            if stats is None:
+                stats = load_archived_day(log.get("archived_day_index", {})[key])
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            return 0
+        except (IndexError, KeyError, OSError, ValueError) as exc:
+            print(f"Giornata non disponibile: {exc}", file=sys.stderr)
+            return 1
     change_activity_requested = "--change-activity" in sys.argv
     if change_activity_requested and request_change_activity_from_running_instance():
         return 0
