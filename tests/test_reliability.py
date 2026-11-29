@@ -887,5 +887,22 @@ class ArchiveMaintenanceTests(unittest.TestCase):
                 self.assertFalse(wg.archived_day_path(old).exists())
 
 
+
+    def test_quarantined_history_blocks_cleanup(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_DIR=root, ACTIVITY_LOG_FILE=root/"activity-log.json",
+                                RESTORE_JOURNAL_FILE=root/"restore-pending.json"):
+                digest = wg.store_archived_day({"work_seconds": 42})
+                os.utime(wg.archived_day_path(digest), (1, 1))
+                wg.write_private_json(wg.ACTIVITY_LOG_FILE, {"days": {}})
+                (root/"activity-log.json.broken.1.json").write_text("unreadable")
+                self.assertEqual(wg.archive_space_status()["quarantined_logs"], 1)
+                with self.assertRaises(RuntimeError):
+                    wg.archive_space_status(cleanup=True)
+                self.assertTrue(wg.archived_day_path(digest).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

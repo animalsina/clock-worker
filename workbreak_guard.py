@@ -652,6 +652,7 @@ def archive_space_status(*, cleanup: bool = False, min_age_days: int = 30) -> di
               "quarantined_logs": len(quarantined),
               "unreferenced": 0, "unreferenced_bytes": 0,
               "eligible": 0, "eligible_bytes": 0, "removed": 0}
+    candidates = []
     for path in folder.glob("*.json"):
         if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", path.stem):
             continue
@@ -666,11 +667,14 @@ def archive_space_status(*, cleanup: bool = False, min_age_days: int = 30) -> di
             load_archived_day(path.stem)
             report["eligible"] += 1
             report["eligible_bytes"] += info.st_size
-            if cleanup:
-                path.unlink()
-                report["removed"] += 1
-    if cleanup and report["removed"]:
-        sync_directory(folder)
+            candidates.append(path)
+    # Validate the complete candidate set before making any destructive change.
+    if cleanup:
+        for path in candidates:
+            path.unlink()
+            report["removed"] += 1
+        if report["removed"]:
+            sync_directory(folder)
     return report
 
 
