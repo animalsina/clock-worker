@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import datetime as dt
 import atexit
+import copy
 import html
 import json
 import math
@@ -180,12 +181,14 @@ class Settings:
             raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             base = cls()
             for key, value in raw.items():
-                if hasattr(base, key):
+                if key in cls.__dataclass_fields__:
                     setattr(base, key, value)
             base.sanitize()
             return base
         except Exception:
-            backup = CONFIG_FILE.with_suffix(".broken.json")
+            backup = CONFIG_FILE.with_name(
+                f"{CONFIG_FILE.name}.broken.{time.time_ns()}.json"
+            )
             try:
                 CONFIG_FILE.rename(backup)
             except Exception:
@@ -293,7 +296,15 @@ class Settings:
         self.slack_call_caller_notification_retention_seconds = clamp_int(
             self.slack_call_caller_notification_retention_seconds, 15, 600
         )
-        self.active_days = [int(x) for x in self.active_days if int(x) in range(7)] or [0, 1, 2, 3, 4]
+        days = set()
+        for value in self.active_days if isinstance(self.active_days, list) else []:
+            try:
+                day = int(value)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if 0 <= day <= 6:
+                days.add(day)
+        self.active_days = sorted(days) or [0, 1, 2, 3, 4]
         self.morning_start = normalize_time(self.morning_start, "09:00")
         self.morning_end = normalize_time(self.morning_end, "13:00")
         self.afternoon_start = normalize_time(self.afternoon_start, "14:00")
@@ -362,7 +373,24 @@ class Settings:
     def save(self) -> None:
         self.sanitize()
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
+        write_private_json(CONFIG_FILE, asdict(self), compact=False)
+
+
+def write_private_json(path: Path, payload: object, *, compact: bool = True) -> None:
+    """Publish complete JSON with private permissions, preserving the old file on failure."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False,
+                      separators=(",", ":") if compact else None,
+                      indent=None if compact else 2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def clamp_int(value: int, low: int, high: int) -> int:
@@ -4401,7 +4429,7 @@ class WorkBreakApp:
         if hasattr(signal, "SIGUSR1"):
             signal.signal(signal.SIGUSR1, self._handle_change_activity_signal)
         self._write_pid_file()
-        atexit.register(self._save_runtime_state, True)
+        atexit.register(self._save_runtime_state_sync_for_exit)
         atexit.register(self._remove_pid_file)
 
     def _write_pid_file(self) -> None:
@@ -5227,6 +5255,9 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         self._slack_detection_busy = False
         self.slack_call_last_detection_detail = detail
         if not self.settings.slack_call_tracking_enabled:
+            return False
+        # Un errore del backend audio non dimostra la fine della chiamata.
+        if not detected and detail.startswith(("Rilevamento non riuscito:", "Rilevamento Slack non riuscito:")):
             return False
 
         was_present = self.slack_call_stream_present
@@ -7544,7 +7575,10 @@ except BaseException as exc:
         runtime = data.get("runtime-state.json")
         if not isinstance(settings, dict):
             raise ValueError("settings.json mancante o non valido")
-        if activity is not None and not isinstance(activity, dict):
+        if activity is not None and (
+            not isinstance(activity, dict)
+            or not isinstance(activity.get("days"), dict)
+        ):
             raise ValueError("activity-log.json non valido")
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError("runtime-state.json non valido")
@@ -7552,27 +7586,18 @@ except BaseException as exc:
 
     @staticmethod
     def _atomic_write_json(path: Path, payload: object) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(path.suffix + ".restore.tmp")
-        temp.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        temp.replace(path)
+        write_private_json(path, payload, compact=False)
 
     def _write_local_restore_safety_backup(self) -> Path:
         RESTORE_SAFETY_DIR.mkdir(parents=True, exist_ok=True)
         payload = self._build_backup_payload("pre-restore-safety")
         filename = (
             "workbreak-guard-before-restore-"
-            + dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            + dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             + ".json"
         )
         path = RESTORE_SAFETY_DIR / filename
-        path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        write_private_json(path, payload, compact=False)
         return path
 
     def _apply_restored_backup(self, payload: dict) -> Path:
@@ -8766,26 +8791,17 @@ except BaseException as exc:
         compact: bool = True,
         suffix: str = ".tmp",
     ) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + suffix)
-        text = json.dumps(
-            payload,
-            ensure_ascii=False,
-            separators=(",", ":") if compact else None,
-            indent=None if compact else 2,
-        )
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        write_private_json(path, payload, compact=compact)
 
     def _clear_runtime_state(self) -> None:
         self.runtime_save_counter = 0
         with self._runtime_write_lock:
             self._runtime_write_generation += 1
             self._runtime_write_pending = None
-        try:
-            RUNTIME_STATE_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+            try:
+                RUNTIME_STATE_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _runtime_write_worker(self, generation: int, payload: dict) -> None:
         temp = RUNTIME_STATE_FILE.with_name(
@@ -8801,9 +8817,8 @@ except BaseException as exc:
             )
             temp.write_text(text, encoding="utf-8")
             with self._runtime_write_lock:
-                current = generation == self._runtime_write_generation
-            if current:
-                temp.replace(RUNTIME_STATE_FILE)
+                if generation == self._runtime_write_generation:
+                    temp.replace(RUNTIME_STATE_FILE)
         except Exception:
             pass
         finally:
@@ -8865,6 +8880,9 @@ except BaseException as exc:
         self._queue_runtime_state_write(generation, payload)
 
     def _save_runtime_state_sync_for_exit(self) -> None:
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
         payload = self._runtime_state_payload()
         if payload is None:
             try:
@@ -10575,10 +10593,8 @@ except BaseException as exc:
 
     def _activity_log_snapshot(self) -> object:
         self._prune_activity_log_for_save()
-        # Il worker serializza fuori dal thread GTK. La struttura viene mutata
-        # soltanto dal main loop; se cambia durante la serializzazione, il save
-        # successivo accodato sostituisce comunque questo snapshot.
-        return self.activity_log
+        # Il worker deve ricevere una fotografia indipendente dal main loop.
+        return copy.deepcopy(self.activity_log)
 
     def _start_activity_log_save_process(self) -> None:
         # os.fork() in un processo GTK già multithread può restare bloccato negli
