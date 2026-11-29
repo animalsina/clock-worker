@@ -4481,6 +4481,9 @@ class WorkBreakApp:
         self._system_sleeping = False
         self._sleep_bus = None
         self._sleep_subscription = 0
+        self._sleep_inhibitor_fd = None
+        self._sleep_inhibitor_generation = 0
+        self._sleep_inhibitor_pending = False
         Gio.bus_get(Gio.BusType.SYSTEM, None, self._connect_sleep_monitor, None)
         GLib.timeout_add_seconds(1, self.tick)
         GLib.timeout_add_seconds(1, self._schedule_slack_call_detection)
@@ -9366,9 +9369,69 @@ except BaseException as exc:
                 "PrepareForSleep", "/org/freedesktop/login1", None,
                 Gio.DBusSignalFlags.NONE, self._on_prepare_for_sleep, None,
             )
+            self._acquire_sleep_inhibitor()
         except Exception:
             # Monotonic/wall gap detection remains the fallback.
             self._sleep_bus = None
+
+    def _acquire_sleep_inhibitor(self) -> None:
+        """Request a bounded logind delay lock without blocking GTK."""
+        if (self._sleep_bus is None or self._sleep_inhibitor_fd is not None
+                or self._sleep_inhibitor_pending or self._system_sleeping):
+            return
+        self._sleep_inhibitor_pending = True
+        generation = self._sleep_inhibitor_generation
+        try:
+            self._sleep_bus.call_with_unix_fd_list(
+                "org.freedesktop.login1", "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager", "Inhibit",
+                GLib.Variant("(ssss)", ("sleep", APP_NAME,
+                    "Save work and timer checkpoints", "delay")),
+                GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE,
+                3000, None, None, self._finish_sleep_inhibitor, generation,
+            )
+        except Exception as exc:
+            self._sleep_inhibitor_pending = False
+            print(f"Delay inhibitor non disponibile: {exc}", file=sys.stderr)
+
+    def _finish_sleep_inhibitor(self, connection, result, generation) -> None:
+        self._sleep_inhibitor_pending = False
+        try:
+            reply, descriptors = connection.call_with_unix_fd_list_finish(result)
+            fd = descriptors.get(reply.unpack()[0])
+            if (generation != self._sleep_inhibitor_generation
+                    or self._system_sleeping or self._sleep_inhibitor_fd is not None
+                    or self._ui_watchdog_stop.is_set()):
+                os.close(fd)
+            else:
+                self._sleep_inhibitor_fd = fd
+        except Exception as exc:
+            print(f"Delay inhibitor non disponibile: {exc}", file=sys.stderr)
+
+    def _release_sleep_inhibitor(self) -> None:
+        self._sleep_inhibitor_generation = getattr(self, "_sleep_inhibitor_generation", 0) + 1
+        fd = getattr(self, "_sleep_inhibitor_fd", None)
+        self._sleep_inhibitor_fd = None
+        if fd is not None:
+            os.close(fd)
+
+    def _checkpoint_before_sleep(self) -> None:
+        """Invalidate pending writes, then synchronously persist current state."""
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            self._activity_save_pending_payload = None
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
+        self._prune_activity_log_for_save()
+        write_private_json(ACTIVITY_LOG_FILE, self.activity_log)
+        payload = self._runtime_state_payload()
+        if payload is None:
+            RUNTIME_STATE_FILE.unlink(missing_ok=True)
+        else:
+            write_private_json(RUNTIME_STATE_FILE, payload)
+        sync_directory(CONFIG_DIR)
+        self.stats_save_counter = self.runtime_save_counter = 0
 
     def _on_prepare_for_sleep(self, _connection, _sender, _path,
                               _interface, _signal, parameters, _data=None) -> None:
@@ -9379,10 +9442,16 @@ except BaseException as exc:
         self._tick_last_mono = time.monotonic()
         self._tick_last_wall = time.time()
         self._tick_remainder = 0.0
-        if sleeping and not self._restored_data_pending_restart:
-            self._save_activity_log()
-            self._save_runtime_state(force=True)
-        elif not sleeping:
+        if sleeping:
+            try:
+                if not self._restored_data_pending_restart:
+                    self._checkpoint_before_sleep()
+            except Exception as exc:
+                print(f"Checkpoint prima della sospensione non riuscito: {exc}", file=sys.stderr)
+            finally:
+                self._release_sleep_inhibitor()
+        else:
+            self._acquire_sleep_inhibitor()
             # Absence retention must not expire solely because the machine slept.
             if self.slack_call_end_missing_since is not None:
                 self.slack_call_end_missing_since = time.monotonic()
@@ -10653,6 +10722,8 @@ except BaseException as exc:
             previous_schema = 0
         raw["schema_version"] = 6
         raw.setdefault("days", {})
+        if not isinstance(raw.get("archived_balance_deltas"), dict):
+            raw["archived_balance_deltas"] = {}
         if not isinstance(raw.get("pending_call_reports"), list):
             raw["pending_call_reports"] = []
         if not isinstance(raw.get("balance_settlements"), dict):
@@ -10761,11 +10832,22 @@ except BaseException as exc:
         days = self.activity_log.setdefault("days", {})
         # Conserva due anni di attività e progetti: memoria utile per molti mesi
         # senza crescita illimitata.
-        for key in sorted(days)[:-730]:
-            days.pop(key, None)
+        if len(days) > 730:
+            archived = self.activity_log.setdefault("archived_balance_deltas", {})
+            for key in sorted(days)[:-730]:
+                try:
+                    day = dt.date.fromisoformat(key)
+                except ValueError:
+                    continue
+                stats = days[key]
+                # Never discard an unclosed day whose balance is not finalized.
+                if not isinstance(stats, dict) or not stats.get("day_closed"):
+                    continue
+                archived[key] = self._stored_balance_delta(day)
+                days.pop(key)
         for stats in days.values():
-            if isinstance(stats, dict) and isinstance(stats.get("activities"), list):
-                stats["activities"] = stats["activities"][-500:]
+            if isinstance(stats, dict) and isinstance(stats.get("activities"), list) and len(stats["activities"]) > 500:
+                del stats["activities"][:-500]
 
     def _write_activity_generation(self, generation: int) -> None:
         try:
@@ -11142,9 +11224,26 @@ except BaseException as exc:
                 total += max(0, int(settlement.get("closed_extra_seconds", 0)))
         return total
 
+    def _archived_balance_through(self, day: dt.date, *, inclusive: bool) -> int:
+        days = self.activity_log.get("days", {})
+        archived = self.activity_log.get("archived_balance_deltas", {})
+        if not isinstance(archived, dict):
+            return 0
+        total = 0
+        for key, value in archived.items():
+            if key in days:
+                continue
+            try:
+                archived_day = dt.date.fromisoformat(key)
+                if archived_day < day or (inclusive and archived_day == day):
+                    total += int(value)
+            except (ValueError, TypeError, OverflowError):
+                continue
+        return total
+
     def active_time_balance_seconds(self, through_day: Optional[dt.date] = None) -> int:
         through = through_day or dt.date.today()
-        total = 0
+        total = self._archived_balance_through(through, inclusive=True)
         for day_key in self.activity_log.get("days", {}):
             try:
                 day = dt.date.fromisoformat(day_key)
@@ -11156,7 +11255,7 @@ except BaseException as exc:
         return total - self._settled_balance_seconds_through(through)
 
     def time_balance_before_day_seconds(self, day: dt.date) -> int:
-        total = 0
+        total = self._archived_balance_through(day, inclusive=False)
         for day_key in self.activity_log.get("days", {}):
             try:
                 stored_day = dt.date.fromisoformat(day_key)
@@ -12909,6 +13008,7 @@ except BaseException as exc:
 
     def quit(self) -> None:
         self._ui_watchdog_stop.set()
+        self._release_sleep_inhibitor()
         if self._sleep_bus is not None and self._sleep_subscription:
             self._sleep_bus.signal_unsubscribe(self._sleep_subscription)
             self._sleep_subscription = 0
