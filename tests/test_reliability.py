@@ -345,6 +345,7 @@ class TimerPhaseIntegrationTests(unittest.TestCase):
                        regular_break_credit_remaining=2, break_credit_eligible_seconds=0,
                        break_credited_seconds=0, break_elapsed=0, return_overrun_seconds=0,
                        manual_break_indefinite=False, break_remaining=1)
+        app._save_runtime_state = Mock()
         app._check_scheduled_backup = Mock()
         app._sync_session = Mock()
         app._cap_work_cycle_to_session_end = Mock()
