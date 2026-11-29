@@ -309,13 +309,12 @@ class NativeSleepTests(unittest.TestCase):
                        slack_call_end_missing_since=None,
                        _tick_last_mono=10.0, _tick_last_wall=100.0, _tick_remainder=0.5)
         app._tick_one_second = Mock(return_value=True)
-        app._save_activity_log = Mock()
-        app._save_runtime_state = Mock()
+        app._checkpoint_before_sleep = Mock()
+        app._acquire_sleep_inhibitor = Mock()
         with patch.object(wg.time, "monotonic", return_value=11.0), patch.object(wg.time, "time", return_value=101.0):
             app._on_prepare_for_sleep(None, None, None, None, None, wg.GLib.Variant("(b)", (True,)))
         self.assertTrue(app._system_sleeping)
-        app._save_activity_log.assert_called_once()
-        app._save_runtime_state.assert_called_once_with(force=True)
+        app._checkpoint_before_sleep.assert_called_once()
         with patch.object(wg.time, "monotonic", return_value=12.0), patch.object(wg.time, "time", return_value=102.0):
             app.tick()
         app._tick_one_second.assert_not_called()
@@ -327,6 +326,66 @@ class NativeSleepTests(unittest.TestCase):
             app.tick()
         app._tick_one_second.assert_called_once()
 
+
+
+
+    def test_delay_fd_released_only_after_checkpoint(self):
+        import os
+        from unittest.mock import Mock
+        read_fd, write_fd = os.pipe()
+        app = make_app(_restored_data_pending_restart=False, _sleep_inhibitor_fd=read_fd)
+        def checkpoint():
+            os.fstat(read_fd)
+        app._checkpoint_before_sleep = Mock(side_effect=checkpoint)
+        try:
+            app._on_prepare_for_sleep(None, None, None, None, None, wg.GLib.Variant("(b)", (True,)))
+            app._checkpoint_before_sleep.assert_called_once()
+            self.assertIsNone(app._sleep_inhibitor_fd)
+            with self.assertRaises(OSError):
+                os.fstat(read_fd)
+        finally:
+            os.close(write_fd)
+
+    def test_checkpoint_writes_both_files_and_invalidates_old_workers(self):
+        from unittest.mock import Mock
+        app = make_app(_activity_save_lock=threading.Lock(), _activity_save_generation=3,
+                       _activity_save_pending_payload=(3, {}), _runtime_write_lock=threading.Lock(),
+                       _runtime_write_generation=5, _runtime_write_pending=(5, {}))
+        app._runtime_state_payload = Mock(return_value={"work_remaining": 42})
+        app.activity_log["days"]["2026-11-27"] = {"work_seconds": 100}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_DIR=root, ACTIVITY_LOG_FILE=root/"activity.json",
+                                RUNTIME_STATE_FILE=root/"runtime.json"):
+                app._checkpoint_before_sleep()
+                self.assertEqual(json.loads(wg.ACTIVITY_LOG_FILE.read_text())["days"]["2026-11-27"]["work_seconds"], 100)
+                self.assertEqual(json.loads(wg.RUNTIME_STATE_FILE.read_text())["work_remaining"], 42)
+        self.assertEqual(app._activity_save_generation, 4)
+        self.assertEqual(app._runtime_write_generation, 6)
+        self.assertIsNone(app._activity_save_pending_payload)
+        self.assertIsNone(app._runtime_write_pending)
+
+
+class HistoricalBalanceTests(unittest.TestCase):
+    def test_pruning_keeps_balance_before_and_after_monthly_settlement(self):
+        from test_workbreak_guard import set_day
+        app = make_app()
+        first = dt.date(2023, 1, 1)
+        for i in range(731):
+            set_day(app, first + dt.timedelta(days=i), day_closed=True,
+                    balance_delta_seconds=100 if i == 0 else -1)
+        last = first + dt.timedelta(days=730)
+        app.activity_log["balance_settlements"] = {
+            "2023-02": {"closure_date": "2023-02-01", "closed_extra_seconds": 40}}
+        before = app.active_time_balance_seconds(last)
+        prior = app.time_balance_before_day_seconds(last)
+        app._prune_activity_log_for_save()
+        self.assertEqual(len(app.activity_log["days"]), 730)
+        self.assertEqual(app.activity_log["archived_balance_deltas"][first.isoformat()], 100)
+        self.assertEqual(app.active_time_balance_seconds(last), before)
+        self.assertEqual(app.time_balance_before_day_seconds(last), prior)
+        app._prune_activity_log_for_save()
+        self.assertEqual(app.active_time_balance_seconds(last), before)
 
 
 class TimerPhaseIntegrationTests(unittest.TestCase):
