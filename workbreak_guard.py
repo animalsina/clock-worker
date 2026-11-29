@@ -5088,6 +5088,7 @@ class WorkBreakApp:
         return self.slack_call_pending_caller_name
 
     def _slack_settings_changed(self) -> None:
+        self._slack_detection_generation = getattr(self, "_slack_detection_generation", 0) + 1
         self._slack_next_detection_monotonic = 0.0
         self._ensure_slack_notification_monitor()
         if not self.settings.slack_call_detect_caller_name:
@@ -5144,7 +5145,9 @@ if pactl:
         )
         if result.returncode == 0 and result.stdout.strip():
             payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
-            for item in payload if isinstance(payload, list) else []:
+            if not isinstance(payload, list):
+                raise ValueError("Formato audio non valido")
+            for item in payload:
                 if not isinstance(item, dict):
                     continue
                 props = item.get("properties", {})
@@ -5180,7 +5183,9 @@ if pw_dump:
         )
         if result.returncode == 0 and result.stdout.strip():
             payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
-            for item in payload if isinstance(payload, list) else []:
+            if not isinstance(payload, list):
+                raise ValueError("Formato audio non valido")
+            for item in payload:
                 if not isinstance(item, dict):
                     continue
                 info = item.get("info", {})
@@ -5227,9 +5232,10 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             )
             output = (result.stdout or "").strip().splitlines()
             line = output[-1] if output else ""
-            if "\t" in line:
+            if result.returncode == 0 and "\t" in line:
                 state, detail = line.split("\t", 1)
-                return state == "1", detail.strip()
+                if state in {"0", "1"}:
+                    return state == "1", detail.strip()
             detail = (result.stderr or line or "output non leggibile").strip()
             return False, f"Rilevamento non riuscito: {detail}"
         except Exception as exc:
@@ -5253,6 +5259,7 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             )
         )
         self._slack_detection_busy = True
+        generation = getattr(self, "_slack_detection_generation", 0)
 
         def worker() -> None:
             try:
@@ -5264,6 +5271,7 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
                 self._apply_slack_call_detection,
                 detected,
                 detail,
+                generation,
             )
 
         threading.Thread(
@@ -5274,9 +5282,11 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         return True
 
     def _apply_slack_call_detection(
-        self, detected: bool, detail: str
+        self, detected: bool, detail: str, generation: Optional[int] = None
     ) -> bool:
         self._slack_detection_busy = False
+        if generation is not None and generation != getattr(self, "_slack_detection_generation", 0):
+            return False
         self.slack_call_last_detection_detail = detail
         if not self.settings.slack_call_tracking_enabled:
             return False
@@ -7670,6 +7680,10 @@ except BaseException as exc:
     def _write_local_restore_safety_backup(self) -> Path:
         RESTORE_SAFETY_DIR.mkdir(parents=True, exist_ok=True)
         payload = self._build_backup_payload("pre-restore-safety")
+        # Restore is invoked on the GTK thread: preserve the latest in-memory
+        # seconds, not only the last periodic checkpoint on disk.
+        payload["data"]["activity-log.json"] = copy.deepcopy(self.activity_log)
+        payload["data"]["runtime-state.json"] = self._runtime_state_payload()
         filename = (
             "workbreak-guard-before-restore-"
             + dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
@@ -7680,6 +7694,7 @@ except BaseException as exc:
         return path
 
     def _apply_restored_backup(self, payload: dict) -> Path:
+        self._validate_backup_payload(payload)
         safety_path = self._write_local_restore_safety_backup()
         current = Settings.load()
         data = payload["data"]
