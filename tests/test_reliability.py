@@ -456,5 +456,45 @@ class LiveBackupTests(unittest.TestCase):
         app._update_persisted_backup_settings.assert_called_once_with(local_backup_last_error="local")
 
 
+
+class HistoricalPolicyTests(unittest.TestCase):
+    def test_closed_day_keeps_original_credit_and_calendar(self):
+        from test_workbreak_guard import set_day
+        app = make_app()
+        day = dt.date(2024, 1, 8)
+        stats = set_day(app, day, day_closed=True, regular_target_at_close=True,
+                        work_seconds=7200, credited_break_seconds=1200,
+                        regular_break_eligible_seconds=1200,
+                        regular_pause_credit_minutes_snapshot=10,
+                        daily_pause_extra_credit_minutes_snapshot=20,
+                        balance_delta_seconds=-20400)
+        app.settings.active_days = [1, 2, 3, 4]
+        app.settings.regular_pause_credit_minutes = 0
+        app.settings.daily_pause_extra_credit_minutes = 0
+        self.assertTrue(app.day_has_regular_target(day))
+        self.assertFalse(app._is_special_workday(day, stats))
+        self.assertEqual(app.credited_break_for_day_seconds(day, stats), 1200)
+        self.assertFalse(app._sync_special_workday_flag(day, stats))
+        self.assertEqual(stats["balance_delta_seconds"], -20400)
+
+    def test_legacy_closed_day_does_not_invent_old_credit_rates(self):
+        from test_workbreak_guard import set_day
+        app = make_app()
+        day = dt.date(2024, 1, 8)
+        stats = set_day(app, day, day_closed=True, work_seconds=7200, credited_break_seconds=1200)
+        app.settings.regular_pause_credit_minutes = 0
+        app.settings.daily_pause_extra_credit_minutes = 0
+        self.assertEqual(app.credited_break_for_day_seconds(day, stats), 1200)
+
+    def test_json_clone_is_equal_and_independent_at_all_levels(self):
+        source = {"days": [{"activities": [{"project": "a", "seconds": 1, "closed": False, "note": None}]}]}
+        snapshot = wg.clone_json_tree(source)
+        self.assertEqual(snapshot, source)
+        source["days"][0]["activities"][0]["seconds"] = 9
+        source["days"].append({})
+        self.assertEqual(snapshot["days"][0]["activities"][0]["seconds"], 1)
+        self.assertEqual(len(snapshot["days"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

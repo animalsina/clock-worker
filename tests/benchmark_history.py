@@ -1,4 +1,5 @@
 """Reproducible synthetic history benchmark, not a desktop resource profile."""
+import copy
 import datetime as dt
 import json
 import resource
@@ -44,6 +45,7 @@ def main():
             "synthetic_activity_rows": 730 * 120,
             "balance_seconds": baseline,
             "snapshot": measure(app._activity_log_snapshot, 8),
+            "deepcopy_reference": measure(lambda: copy.deepcopy(app.activity_log), 8),
             "balance_query": measure(lambda: app.active_time_balance_seconds(last), 100),
             "atomic_checkpoint": measure(lambda: wg.write_private_json(path, snapshot), 5),
             "checkpoint_bytes": path.stat().st_size,
