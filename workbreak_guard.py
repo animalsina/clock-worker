@@ -7386,10 +7386,10 @@ except BaseException as exc:
                 pass
 
     def _current_backup_schedule_key(
-        self, now: Optional[dt.datetime] = None
+        self, now: Optional[dt.datetime] = None, settings: Optional[Settings] = None
     ) -> str:
         current = now or dt.datetime.now()
-        frequency = Settings.load().google_drive_backup_frequency
+        frequency = (settings if settings is not None else Settings.load()).google_drive_backup_frequency
         if frequency == "daily":
             return f"daily:{current.date().isoformat()}"
         if frequency == "monthly":
@@ -7580,7 +7580,8 @@ except BaseException as exc:
                 self._show_backup_message(parent, "Backup già in corso", message)
             return False, message
 
-        settings = Settings.load()
+        settings = (Settings(**_snapshot["data"]["settings.json"])
+                    if _snapshot is not None else Settings.load())
         requested = set(targets or ())
         if not requested:
             if settings.local_backup_enabled:
@@ -7607,10 +7608,12 @@ except BaseException as exc:
         successes: list[str] = []
         errors: list[str] = []
         updates: dict[str, object] = {}
-        schedule_key = "" if manual else self._current_backup_schedule_key()
         try:
             payload = _snapshot if _snapshot is not None else self._build_live_backup_payload(
                 "manual" if manual else "automatic"
+            )
+            schedule_key = "" if manual else self._current_backup_schedule_key(
+                dt.datetime.fromisoformat(payload["created_at"]), settings
             )
             timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             filename = f"workbreak-guard-backup-{timestamp}.json"
@@ -7618,12 +7621,12 @@ except BaseException as exc:
                 prefix="workbreak-guard-backup-",
                 suffix=".json",
                 delete=False,
+                mode="w", encoding="utf-8",
             ) as handle:
                 temp_path = Path(handle.name)
-            temp_path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+                # Compact portable JSON keeps the same schema and reduces disk,
+                # network traffic and peak memory from building a large string.
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
             now_text = dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
             if "local" in requested:
