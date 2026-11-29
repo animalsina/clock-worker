@@ -7184,6 +7184,13 @@ def fail(message):
 def write_remote(local_path, remote_uri):
     destination = Gio.File.new_for_uri(remote_uri)
     preserve_remote(remote_uri)
+    # For native files GIO supports atomic replacement. The Google Drive
+    # backend may not, so retain its documented delete/create fallback.
+    if destination.is_native():
+        stream = destination.replace(None, False, Gio.FileCreateFlags.PRIVATE, None)
+        upload_stream(local_path, stream)
+        verify_remote(local_path, remote_uri)
+        return
     try:
         destination.delete(None)
     except Exception as exc:
@@ -7196,7 +7203,12 @@ def write_remote(local_path, remote_uri):
         if not missing:
             raise
 
-    stream = destination.create(Gio.FileCreateFlags.NONE, None)
+    stream = destination.create(Gio.FileCreateFlags.PRIVATE, None)
+    upload_stream(local_path, stream)
+    verify_remote(local_path, remote_uri)
+
+
+def upload_stream(local_path, stream):
     closed = False
     try:
         with open(local_path, "rb") as handle:
@@ -7219,6 +7231,25 @@ def write_remote(local_path, remote_uri):
                 stream.close(None)
             except Exception:
                 pass
+
+
+def verify_remote(local_path, remote_uri):
+    expected = hashlib.sha256()
+    with open(local_path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            expected.update(block)
+    actual = hashlib.sha256()
+    stream = Gio.File.new_for_uri(remote_uri).read(None)
+    try:
+        while True:
+            block = bytes(stream.read_bytes(1024 * 1024, None).get_data())
+            if not block:
+                break
+            actual.update(block)
+    finally:
+        stream.close(None)
+    if actual.digest() != expected.digest():
+        raise OSError("Verifica SHA-256 del backup remoto fallita")
 
 
 def read_remote(remote_uri, local_path):
@@ -7267,6 +7298,11 @@ def preserve_remote(remote_uri):
             valid = False
         if valid:
             os.replace(name, folder / (key + ".json"))
+            directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -7321,7 +7357,10 @@ except BaseException as exc:
         cls, source: Gio.File, destination_path: Path
     ) -> None:
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        temp = destination_path.with_name(destination_path.name + ".tmp")
+        fd, name = tempfile.mkstemp(prefix=f".{destination_path.name}.",
+                                    dir=destination_path.parent)
+        os.close(fd)
+        temp = Path(name)
         try:
             cls._run_gio_transfer_helper(
                 "read",
