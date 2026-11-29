@@ -7622,6 +7622,13 @@ except BaseException as exc:
         for field_name in preserved_fields:
             restored_settings[field_name] = getattr(current, field_name)
 
+        # Invalida i worker precedenti prima di sostituire i dati ripristinati.
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            self._activity_save_pending_payload = None
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
         self._atomic_write_json(CONFIG_FILE, restored_settings)
         activity = data.get("activity-log.json")
         if activity is None:
@@ -8880,6 +8887,8 @@ except BaseException as exc:
         self._queue_runtime_state_write(generation, payload)
 
     def _save_runtime_state_sync_for_exit(self) -> None:
+        if getattr(self, "_restored_data_pending_restart", False):
+            return
         with self._runtime_write_lock:
             self._runtime_write_generation += 1
             self._runtime_write_pending = None
@@ -10402,10 +10411,17 @@ except BaseException as exc:
         }
         try:
             loaded = json.loads(ACTIVITY_LOG_FILE.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("days", {}), dict):
-                raw = loaded
-        except Exception:
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("days", {}), dict):
+                raise ValueError("Storico attività non valido")
+            raw = loaded
+        except FileNotFoundError:
             pass
+        except (ValueError, UnicodeError):
+            # Conserva il file originale per un recupero manuale.
+            quarantine = ACTIVITY_LOG_FILE.with_name(
+                f"{ACTIVITY_LOG_FILE.name}.broken.{time.time_ns()}.json"
+            )
+            ACTIVITY_LOG_FILE.rename(quarantine)
 
         try:
             previous_schema = int(raw.get("schema_version", 0) or 0)
@@ -10559,8 +10575,10 @@ except BaseException as exc:
                 )
             except Exception:
                 current_generation = generation
-            if current_generation == generation:
-                temp.replace(ACTIVITY_LOG_FILE)
+            with self._activity_save_lock:
+                if (current_generation == generation
+                        and self._activity_save_generation == generation):
+                    temp.replace(ACTIVITY_LOG_FILE)
         except Exception:
             pass
         finally:
@@ -10624,6 +10642,8 @@ except BaseException as exc:
         self._start_activity_log_save_process()
 
     def _save_activity_log_sync_for_exit(self) -> None:
+        if getattr(self, "_restored_data_pending_restart", False):
+            return
         self._prune_activity_log_for_save()
         self._activity_save_generation += 1
         generation = self._activity_save_generation
