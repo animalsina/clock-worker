@@ -285,6 +285,23 @@ class RestoreJournalTests(unittest.TestCase):
             wg.WorkBreakApp._validate_backup_payload(payload)
 
 
+
+    def test_prepared_restore_remains_until_next_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_FILE=root/"settings.json", ACTIVITY_LOG_FILE=root/"activity-log.json",
+                                RUNTIME_STATE_FILE=root/"runtime-state.json", RESTORE_JOURNAL_FILE=root/"restore-pending.json"):
+                data = {"settings.json": {"work_minutes": 30},
+                        "activity-log.json": {"days": {}}, "runtime-state.json": None}
+                wg.write_private_json(wg.RESTORE_JOURNAL_FILE, data)
+                wg.apply_restore_journal(data, clear=False)
+                self.assertTrue(wg.RESTORE_JOURNAL_FILE.exists())
+                wg.write_private_json(wg.CONFIG_FILE, {"work_minutes": 99})
+                self.assertTrue(wg.recover_pending_restore())
+                self.assertEqual(json.loads(wg.CONFIG_FILE.read_text())["work_minutes"], 30)
+                self.assertFalse(wg.RESTORE_JOURNAL_FILE.exists())
+
+
 class NativeSleepTests(unittest.TestCase):
     def test_sleep_freezes_timer_and_resume_drops_elapsed_gap(self):
         from unittest.mock import Mock
