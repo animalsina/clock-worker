@@ -791,5 +791,86 @@ class DetailedArchiveTests(unittest.TestCase):
         self.assertEqual(len(app.activity_log["days"]), 0)
 
 
+
+class StreamingImportTests(unittest.TestCase):
+    def test_import_handles_chunk_boundaries_and_stages_only_archive(self):
+        import io
+        source = {"backup_format": "workbreak-guard-portable-json", "schema_version": 1,
+                  "data": {"settings.json": {"work_minutes": 37},
+                           "activity-log.json": {"days": {}, "archived_days": {
+                               "2020-01-01": {"work_seconds": 3600, "activities": [
+                                   {"text": "Caffè \\" + chr(34), "seconds": 1.25e-7}]}}},
+                           "runtime-state.json": None}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(wg, "CONFIG_DIR", root):
+                for size in (1, 3, 7, 64):
+                    reader = wg.BackupJSONReader(io.StringIO(json.dumps(source, ensure_ascii=False)), size)
+                    payload = wg.StagedBackup(reader.object())
+                    self.assertFalse(reader.peek())
+                    wg.WorkBreakApp._validate_backup_payload(payload)
+                    log = payload["data"]["activity-log.json"]
+                    self.assertNotIn("archived_days", log)
+                    self.assertEqual(wg.load_archived_day(log["archived_day_index"]["2020-01-01"]),
+                                     source["data"]["activity-log.json"]["archived_days"]["2020-01-01"])
+
+    def test_stream_rejects_duplicate_keys_local_references_and_trailing_data(self):
+        import io
+        samples = ['{"data":{"activity-log.json":{"archived_day_index":{}}}}',
+                   '{"data":{"data":1,"data":2}}', '{"data":{"x":1,}}',
+                   '{"data":{"x":1e}}']
+        for raw in samples:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                wg.BackupJSONReader(io.StringIO(raw), 3).object()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"backup.json"
+            path.write_text("{} {}")
+            with self.assertRaises(ValueError):
+                wg.read_portable_backup(path)
+
+    def test_staged_restore_journal_references_verified_objects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_DIR=root, CONFIG_FILE=root/"settings.json",
+                                ACTIVITY_LOG_FILE=root/"activity-log.json",
+                                RUNTIME_STATE_FILE=root/"runtime-state.json",
+                                RESTORE_JOURNAL_FILE=root/"restore-pending.json"):
+                path = root/"portable.json"
+                wg.write_private_json(path, {"backup_format": "workbreak-guard-portable-json",
+                    "schema_version": 1, "data": {"settings.json": {}, "runtime-state.json": None,
+                    "activity-log.json": {"days": {}, "archived_days": {"2020-01-01": {"work_seconds": 77}}}}})
+                staged = wg.read_portable_backup(path)
+                wg.write_private_json(wg.RESTORE_JOURNAL_FILE, staged["data"])
+                self.assertTrue(wg.recover_pending_restore())
+                log = json.loads(wg.ACTIVITY_LOG_FILE.read_text())
+                self.assertEqual(wg.load_archived_day(log["archived_day_index"]["2020-01-01"])["work_seconds"], 77)
+
+
+class ArchiveMaintenanceTests(unittest.TestCase):
+    def test_cleanup_is_explicit_age_gated_and_keeps_references(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_DIR=root, ACTIVITY_LOG_FILE=root/"activity-log.json",
+                                RESTORE_JOURNAL_FILE=root/"restore-pending.json"):
+                kept = wg.store_archived_day({"work_seconds": 1})
+                old = wg.store_archived_day({"work_seconds": 2})
+                recent = wg.store_archived_day({"work_seconds": 3})
+                for digest in (kept, old):
+                    os.utime(wg.archived_day_path(digest), (1, 1))
+                wg.write_private_json(wg.ACTIVITY_LOG_FILE, {"days": {},
+                    "archived_day_index": {"2020-01-01": kept}})
+                self.assertEqual(wg.archive_space_status()["eligible"], 1)
+                self.assertTrue(wg.archived_day_path(old).exists())
+                wg.write_private_json(wg.RESTORE_JOURNAL_FILE, {})
+                with self.assertRaises(RuntimeError):
+                    wg.archive_space_status(cleanup=True)
+                wg.RESTORE_JOURNAL_FILE.unlink()
+                self.assertEqual(wg.archive_space_status(cleanup=True)["removed"], 1)
+                self.assertTrue(wg.archived_day_path(kept).exists())
+                self.assertTrue(wg.archived_day_path(recent).exists())
+                self.assertFalse(wg.archived_day_path(old).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
