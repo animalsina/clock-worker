@@ -429,6 +429,8 @@ def store_archived_day(stats: dict) -> str:
     encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()
     path = archived_day_path(digest)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Percorso archivio non valido")
     try:
         if path.exists() and load_archived_day(digest) == stats:
             return digest
@@ -441,7 +443,10 @@ def store_archived_day(stats: dict) -> str:
 
 
 def load_archived_day(digest: str) -> dict:
-    stats = json.loads(archived_day_path(digest).read_text(encoding="utf-8"))
+    path = archived_day_path(digest)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Percorso archivio non valido")
+    stats = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(stats, dict):
         raise ValueError("Giornata archiviata non valida")
     encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -591,17 +596,19 @@ class BackupJSONReader:
             seen.add(key)
             self.take(":")
             child = path + (key,)
-            if child in (("data",), ("data", "activity-log.json")) and self.peek() == "{":
+            if child in (("data",), ("data", "activity-log.json"),
+                         ("data", "activity-log.json", "days")) and self.peek() == "{":
                 result[key] = self.object(child)
             elif child == ("data", "activity-log.json", "archived_days"):
                 index = self.object(child)
                 if "archived_day_index" in result:
                     raise ValueError("Riferimenti archivio duplicati")
                 result["archived_day_index"] = index
-            elif path == ("data", "activity-log.json", "archived_days"):
+            elif path in (("data", "activity-log.json", "archived_days"),
+                          ("data", "activity-log.json", "days")):
                 stats = self.value()
                 validate_backup_day(key, stats)
-                result[key] = store_archived_day(stats)
+                result[key] = store_archived_day(stats) if path[-1] == "archived_days" else stats
             else:
                 if child == ("data", "activity-log.json", "archived_day_index"):
                     # Earlier backups could include an empty index. No external
@@ -627,16 +634,22 @@ def archive_space_status(*, cleanup: bool = False, min_age_days: int = 30) -> di
     index = log.get("archived_day_index", {})
     if not isinstance(index, dict):
         raise ValueError("Indice archivio non valido")
+    folder = CONFIG_DIR / "history-archive"
+    if folder.is_symlink():
+        raise ValueError("Directory archivio non valida")
     referenced = set()
     for key, digest in index.items():
         dt.date.fromisoformat(key)
         load_archived_day(digest)
         referenced.add(digest)
-    folder = CONFIG_DIR / "history-archive"
-    if folder.is_symlink():
-        raise ValueError("Directory archivio non valida")
+    # A quarantined log could contain the only reference to recoverable history.
+    # Refuse destructive maintenance until those files have been reconciled.
+    quarantined = list(ACTIVITY_LOG_FILE.parent.glob(f"{ACTIVITY_LOG_FILE.name}.broken.*.json"))
+    if cleanup and quarantined:
+        raise RuntimeError("Storici in quarantena presenti: riconciliarli prima della pulizia")
     cutoff = time.time() - max(30, min_age_days) * 86400
     report = {"referenced": len(referenced), "referenced_bytes": 0,
+              "quarantined_logs": len(quarantined),
               "unreferenced": 0, "unreferenced_bytes": 0,
               "eligible": 0, "eligible_bytes": 0, "removed": 0}
     for path in folder.glob("*.json"):
