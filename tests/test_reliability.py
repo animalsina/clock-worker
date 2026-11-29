@@ -1,6 +1,6 @@
 """Regression tests for persistence and audio detection; no desktop required."""
+import datetime as dt
 import json
-import os
 import tempfile
 import threading
 import unittest
@@ -84,6 +84,44 @@ class SlackDetectionTests(unittest.TestCase):
         self.assertTrue(app.slack_call_stream_present)
         self.assertIsNone(app.slack_call_end_missing_since)
 
+
+
+class BackupRetryTests(unittest.TestCase):
+    def test_local_backup_is_private_and_complete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.json"
+            destination = Path(folder) / "backup.json"
+            source.write_bytes(b'{"valid": true}')
+            wg.WorkBreakApp._write_local_backup_file(source, destination)
+            self.assertEqual(destination.read_bytes(), source.read_bytes())
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(set(Path(folder).iterdir()), {source, destination})
+
+    def test_failed_scheduled_backup_can_retry_after_cooldown(self):
+        app = make_app(_backup_next_check_monotonic=0.0,
+                       _backup_attempted_targets={"local:daily:2026-11-26"})
+        settings = wg.Settings(google_drive_backup_frequency="daily",
+                               google_drive_backup_folder_uri="",
+                               local_backup_enabled=True)
+        captured = []
+        def start(**kwargs):
+            captured.append(kwargs)
+            return True
+        app.backup_data_async = start
+        now = dt.datetime(2026, 11, 27, 10)
+        with patch.object(wg.Settings, "load", return_value=settings), \
+                patch.object(wg.time, "monotonic", return_value=100.0):
+            app._check_scheduled_backup(now)
+            self.assertEqual(app._backup_attempted_targets, {"local:daily:2026-11-27"})
+            captured[0]["on_complete"](False, "offline")
+            self.assertEqual(app._backup_attempted_targets, set())
+            self.assertEqual(app._backup_next_check_monotonic, 400.0)
+            app._check_scheduled_backup(now)
+            self.assertEqual(len(captured), 1)
+        with patch.object(wg.Settings, "load", return_value=settings), \
+                patch.object(wg.time, "monotonic", return_value=401.0):
+            app._check_scheduled_backup(now)
+        self.assertEqual(len(captured), 2)
 
 if __name__ == "__main__":
     unittest.main()
