@@ -587,15 +587,16 @@ class InstanceLockTests(unittest.TestCase):
 
 
 class SlackSuspendTests(unittest.TestCase):
-    def test_audio_failure_clears_unconfirmed_absence(self):
+    def test_audio_failure_preserves_frozen_accounting_and_restarts_retention(self):
         app = make_app(slack_call_stream_present=False,
                        slack_call_end_missing_since=10.0,
                        slack_call_end_missing_wall_at=dt.datetime(2026, 11, 27, 10),
                        slack_call_tracking_active=True)
         app.settings.slack_call_tracking_enabled = True
-        app._apply_slack_call_detection(False, "Rilevamento non riuscito: timeout")
-        self.assertIsNone(app.slack_call_end_missing_since)
-        self.assertIsNone(app.slack_call_end_missing_wall_at)
+        with patch.object(wg.time, "monotonic", return_value=100.0):
+            app._apply_slack_call_detection(False, "Rilevamento non riuscito: timeout")
+        self.assertEqual(app.slack_call_end_missing_since, 100.0)
+        self.assertEqual(app.slack_call_end_missing_wall_at, dt.datetime(2026, 11, 27, 10))
         self.assertTrue(app.slack_call_tracking_active)
 
     def test_sleep_does_not_consume_call_presence_confirmation_time(self):
