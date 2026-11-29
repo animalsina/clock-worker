@@ -394,6 +394,25 @@ def write_private_json(path: Path, payload: object, *, compact: bool = True) -> 
         temp.unlink(missing_ok=True)
 
 
+def elapsed_tick_budget(previous_mono: float, previous_wall: float,
+                        current_mono: float, current_wall: float,
+                        remainder: float = 0.0) -> tuple[int, float]:
+    """Count short scheduling delays, never replay suspension or clock jumps.
+
+    Long gaps are intentionally discarded: there is no evidence of work during
+    sleep, a frozen UI or a large clock correction.
+    """
+    elapsed = current_mono - previous_mono
+    wall_elapsed = current_wall - previous_wall
+    if (not 0 <= elapsed <= 5.0
+            or abs(wall_elapsed - elapsed) > 2.0
+            or wall_elapsed < 0):
+        return 0, 0.0
+    total = max(0.0, remainder) + elapsed
+    whole = int(total)
+    return whole, total - whole
+
+
 def clamp_int(value: int, low: int, high: int) -> int:
     try:
         ivalue = int(value)
@@ -4414,6 +4433,9 @@ class WorkBreakApp:
             GLib.idle_add(self._restore_pending_runtime_window)
         else:
             self._sync_session(now, force=True)
+        self._tick_last_mono = time.monotonic()
+        self._tick_last_wall = time.time()
+        self._tick_remainder = 0.0
         GLib.timeout_add_seconds(1, self.tick)
         GLib.timeout_add_seconds(1, self._schedule_slack_call_detection)
         GLib.timeout_add(250, self._ui_heartbeat)
@@ -8009,6 +8031,7 @@ except BaseException as exc:
             except Exception:
                 continue
             if self._sync_special_workday_flag(day, days.get(day_key)):
+                self._normalize_extra_allocations_for_day(day)
                 changed = True
         if changed:
             self._recalculate_pause_credits()
@@ -8974,11 +8997,16 @@ except BaseException as exc:
             return False
         try:
             raw = json.loads(RUNTIME_STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
+            if not isinstance(raw, dict) or int(raw.get("schema_version", 0)) not in range(1, 10):
+                raise ValueError("Versione dello stato non valida")
+        except (ValueError, TypeError, OverflowError):
+            quarantine = RUNTIME_STATE_FILE.with_name(
+                f"{RUNTIME_STATE_FILE.name}.broken.{time.time_ns()}.json"
+            )
+            RUNTIME_STATE_FILE.rename(quarantine)
             self._clear_runtime_state()
             return False
-        if not isinstance(raw, dict) or int(raw.get("schema_version", 0)) not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
-            self._clear_runtime_state()
+        except OSError:
             return False
 
         phase = str(raw.get("phase", "work"))
@@ -9237,7 +9265,24 @@ except BaseException as exc:
         self._show_stop_alert(immediate=True)
 
     def tick(self) -> bool:
-        now = dt.datetime.now()
+        current_mono = time.monotonic()
+        current_wall = time.time()
+        steps, remainder = elapsed_tick_budget(
+            self._tick_last_mono, self._tick_last_wall,
+            current_mono, current_wall, self._tick_remainder,
+        )
+        self._tick_last_mono = current_mono
+        self._tick_last_wall = current_wall
+        self._tick_remainder = remainder
+        now = dt.datetime.fromtimestamp(current_wall)
+        for index in range(steps):
+            step_now = now - dt.timedelta(seconds=steps - index - 1)
+            # Never backdate a sample into yesterday after a day rollover.
+            if step_now.date() == now.date():
+                self._tick_one_second(step_now)
+        return True
+
+    def _tick_one_second(self, now: dt.datetime) -> bool:
         if self._restored_data_pending_restart:
             self.clock.hide()
             self._update_ui()
@@ -12532,9 +12577,12 @@ except BaseException as exc:
         if self.indicator is None:
             return
         label = self.compact_indicator_label()
+        if getattr(self, "_last_indicator_label", None) == (self.indicator, label):
+            return
         try:
             if hasattr(self.indicator, "set_label"):
                 self.indicator.set_label(label, "88m88 · 88h88 da fare")
+                self._last_indicator_label = (self.indicator, label)
         except Exception:
             pass
 
@@ -12715,17 +12763,18 @@ except BaseException as exc:
         if progress:
             text = f"{text}\n{progress}"
         self._update_indicator_label()
-        if self.indicator_status_item:
+        if self.indicator_status_item and self.indicator_status_item.get_label() != text:
             self.indicator_status_item.set_label(text)
         if self.indicator_toggle_item:
-            self.indicator_toggle_item.set_label(
-                "Disattiva Promemoria" if self.settings.enabled else "Riattiva promemoria"
-            )
+            toggle = "Disattiva Promemoria" if self.settings.enabled else "Riattiva promemoria"
+            if self.indicator_toggle_item.get_label() != toggle:
+                self.indicator_toggle_item.set_label(toggle)
         if self.control_window:
             self.control_window.update(text, self.settings.enabled)
         if self.settings_window and self.settings_window.get_visible():
             try:
-                self.settings_window.enabled.set_active(self.settings.enabled)
+                if self.settings_window.enabled.get_active() != self.settings.enabled:
+                    self.settings_window.enabled.set_active(self.settings.enabled)
             except Exception:
                 pass
 
