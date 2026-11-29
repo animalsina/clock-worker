@@ -22,3 +22,7 @@ jobs:
         run: |
           export HOME="$(mktemp -d)"
           xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Measure history and checkpoint performance
+        run: |
+          export HOME="$(mktemp -d)"
+          /usr/bin/python3 tests/benchmark_history.py
