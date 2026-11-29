@@ -56,6 +56,7 @@ import threading
 import wave
 import time
 from dataclasses import dataclass, asdict, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -416,6 +417,7 @@ def parse_hhmm(value: str) -> dt.time:
     return dt.time(int(h), int(m))
 
 
+@lru_cache(maxsize=32)
 def easter_date(year: int) -> dt.date:
     """Algoritmo Meeus/Jones/Butcher per Pasqua gregoriana."""
     a = year % 19
@@ -7022,6 +7024,10 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         helper = r"""
 import os
 import sys
+import hashlib
+import json
+import tempfile
+from pathlib import Path
 
 import gi
 from gi.repository import Gio, GLib
@@ -7034,6 +7040,7 @@ def fail(message):
 
 def write_remote(local_path, remote_uri):
     destination = Gio.File.new_for_uri(remote_uri)
+    preserve_remote(remote_uri)
     try:
         destination.delete(None)
     except Exception as exc:
@@ -7089,6 +7096,37 @@ def read_remote(remote_uri, local_path):
             stream.close(None)
         except Exception:
             pass
+
+
+def preserve_remote(remote_uri):
+    # GVfs Google Drive may not implement atomic replacement. Preserve the
+    # previous valid remote file locally BEFORE any destructive operation.
+    folder = Path.home() / ".config" / "workbreak-guard" / "remote-recovery"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(remote_uri.encode("utf-8")).hexdigest()
+    fd, name = tempfile.mkstemp(prefix=".remote-", suffix=".tmp", dir=folder)
+    os.close(fd)
+    try:
+        try:
+            read_remote(remote_uri, name)
+        except GLib.Error as exc:
+            if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND):
+                return
+            raise
+        # Do not replace a known-good recovery copy with an interrupted upload.
+        try:
+            with open(name, encoding="utf-8") as handle:
+                previous = json.load(handle)
+            valid = isinstance(previous, dict) and (
+                previous.get("backup_format") == "workbreak-guard-portable-json"
+            ) and isinstance(previous.get("data"), dict)
+        except (ValueError, UnicodeError):
+            valid = False
+        if valid:
+            os.replace(name, folder / (key + ".json"))
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 try:
@@ -7168,9 +7206,16 @@ except BaseException as exc:
     @staticmethod
     def _write_local_backup_file(source: Path, destination: Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temp = destination.with_name(destination.name + ".tmp")
-        shutil.copy2(source, temp)
-        temp.replace(destination)
+        fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+                shutil.copyfileobj(input_file, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp, destination)
+        finally:
+            temp.unlink(missing_ok=True)
 
     @staticmethod
     def _friendly_local_backup_error(exc: Exception) -> str:
@@ -7361,7 +7406,7 @@ except BaseException as exc:
             payload = self._build_backup_payload(
                 "manual" if manual else "automatic"
             )
-            timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             filename = f"workbreak-guard-backup-{timestamp}.json"
             with tempfile.NamedTemporaryFile(
                 prefix="workbreak-guard-backup-",
@@ -7532,6 +7577,7 @@ except BaseException as exc:
         targets: set[str] = set()
         local_attempt = f"local:{key}"
         google_attempt = f"google:{key}"
+        self._backup_attempted_targets.intersection_update({local_attempt, google_attempt})
         if (
             settings.local_backup_enabled
             and settings.local_backup_last_auto_key != key
@@ -7547,10 +7593,21 @@ except BaseException as exc:
             targets.add("google")
             self._backup_attempted_targets.add(google_attempt)
         if targets:
+            def completed(success: bool, _message: str) -> None:
+                if not success:
+                    # Le destinazioni già riuscite vengono escluse dal loro auto_key.
+                    # Ritenta quelle fallite senza martellare un Drive offline.
+                    for target in targets:
+                        self._backup_attempted_targets.discard(f"{target}:{key}")
+                    self._backup_next_check_monotonic = max(
+                        self._backup_next_check_monotonic, time.monotonic() + 300
+                    )
+
             started = self.backup_data_async(
                 manual=False,
                 notify=False,
                 targets=targets,
+                on_complete=completed,
             )
             if not started:
                 for target in targets:
@@ -8817,12 +8874,7 @@ except BaseException as exc:
         )
         try:
             RUNTIME_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            text = json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            temp.write_text(text, encoding="utf-8")
+            write_private_json(temp, payload)
             with self._runtime_write_lock:
                 if generation == self._runtime_write_generation:
                     temp.replace(RUNTIME_STATE_FILE)
@@ -10561,12 +10613,7 @@ except BaseException as exc:
         )
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            text = json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            temp.write_text(text, encoding="utf-8")
+            write_private_json(temp, payload)
             try:
                 current_generation = int(
                     self._activity_generation_file.read_text(
