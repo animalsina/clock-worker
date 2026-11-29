@@ -1,6 +1,7 @@
 """Profile the actual app with isolated representative history and local backups."""
 import datetime as dt
 import json
+import os
 import resource
 import time
 from pathlib import Path
@@ -29,10 +30,14 @@ def main():
                            google_drive_backup_frequency="off")
     settings.save()
     today = dt.date.today()
+    long_run = os.environ.get("WBG_SOAK") == "1"
+    history_days = 1095 if long_run else 365
+    active_seconds = 3600 if long_run else 180
+    backup_times = list(range(60, 3630, 60)) if long_run else [45, 75, 105, 135, 165, 195]
     history = {"schema_version": 6, "days": {}, "projects": {},
-               "balance_enabled_from": (today - dt.timedelta(days=365)).isoformat(),
+               "balance_enabled_from": (today - dt.timedelta(days=history_days)).isoformat(),
                "balance_settlements": {}}
-    for index in range(1, 366):
+    for index in range(1, history_days + 1):
         day = today - dt.timedelta(days=index)
         totals = [{"text": f"Task {i}", "project": f"Project {i % 10}",
                    "work_seconds": 720, "extra_seconds": 0, "last_used": day.isoformat()}
@@ -48,7 +53,7 @@ def main():
     wg.write_private_json(wg.ACTIVITY_LOG_FILE, history)
     del history
     app = wg.WorkBreakApp()
-    results = {"history_days": 365, "history_activity_totals": 14600,
+    results = {"history_days": history_days, "history_activity_totals": history_days * 40,
                "backup_results": [], "rss_samples_kib": []}
     start_wall = time.monotonic()
     start_cpu = time.process_time()
@@ -100,22 +105,27 @@ def main():
         return False
 
     wg.GLib.timeout_add_seconds(30, start_active)
-    for second in (45, 75, 105, 135, 165, 195):
+    for second in backup_times:
         wg.GLib.timeout_add_seconds(second, backup)
     wg.GLib.timeout_add_seconds(10, sample_rss)
-    wg.GLib.timeout_add_seconds(210, finish)
+    wg.GLib.timeout_add_seconds(30 + active_seconds, finish)
     app.run()
-    assert 175 <= results["recorded_work_seconds"] <= 185, results
-    assert results["backup_results"] == [True] * 6, results
+    tolerance = 30 if long_run else 5
+    assert abs(results["recorded_work_seconds"] - active_seconds) <= tolerance, results
+    assert results["backup_results"] == [True] * len(backup_times), results
     files = sorted(backup_dir.glob("*.json"))
-    assert len(files) == 6, files
+    assert len(files) == len(backup_times), files
     for path in files:
         payload = app._validate_backup_payload(json.loads(path.read_text()))
-        assert len(payload["data"]["activity-log.json"]["days"]) >= 365
+        log = payload["data"]["activity-log.json"]
+        assert len(log["days"]) + len(log.get("archived_days", {})) >= history_days
     results["backup_bytes"] = sum(path.stat().st_size for path in files)
     persisted = json.loads(wg.ACTIVITY_LOG_FILE.read_text())
     assert persisted["days"][today.isoformat()]["work_seconds"] == results["recorded_work_seconds"]
-    print("DESKTOP_PROFILE " + json.dumps(results, sort_keys=True))
+    print("DESKTOP_PROFILE " + json.dumps(results, sort_keys=True), flush=True)
+    if long_run:
+        samples = results["rss_samples_kib"][12:]
+        assert samples and max(samples) - min(samples) <= 32768, "RSS variation after warmup exceeds 32 MiB"
 
 
 if __name__ == "__main__":
