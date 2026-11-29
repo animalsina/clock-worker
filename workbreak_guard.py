@@ -450,15 +450,6 @@ def load_archived_day(digest: str) -> dict:
     return stats
 
 
-def portable_activity_log(log: dict) -> dict:
-    """Include old details in a portable backup without mutating live state."""
-    result = dict(log)
-    index = result.pop("archived_day_index", {})
-    if index:
-        result["archived_days"] = {key: load_archived_day(digest) for key, digest in index.items()}
-    return result
-
-
 def dump_portable_backup(payload: dict, handle) -> None:
     """Stream archived days individually; do not hydrate the entire archive."""
     data = payload["data"]
@@ -509,6 +500,8 @@ def materialize_activity_archive(log: dict) -> dict:
     if not isinstance(archived, dict):
         raise ValueError("Archivio storico non valido")
     index = dict(result.get("archived_day_index", {}))
+    if set(result.get("days", {})) & (set(index) | set(archived)):
+        raise ValueError("Giornate duplicate nello storico e nell'archivio")
     for key, digest in index.items():
         dt.date.fromisoformat(key)
         load_archived_day(digest)
@@ -7226,7 +7219,8 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         }
 
     def _build_google_drive_backup_payload(self, backup_type: str) -> dict:
-        return self._build_backup_payload(backup_type)
+        # Legacy internal helper; use live snapshot, not stale disk state.
+        return self._build_live_backup_payload(backup_type)
 
     @staticmethod
     def _is_gio_error(exc: Exception, code: Gio.IOErrorEnum) -> bool:
@@ -7935,19 +7929,22 @@ except BaseException as exc:
             archived = activity.get("archived_days", {})
             if not isinstance(archived, dict) or activity.get("archived_day_index"):
                 raise ValueError("Il backup deve contenere i dati storici, non riferimenti locali")
-            for key, stats in list(activity["days"].items()) + list(archived.items()):
-                dt.date.fromisoformat(key)
-                if not isinstance(stats, dict):
-                    raise ValueError("Giornata del backup non valida")
-                for field_name in ("work_seconds", "break_seconds", "credited_break_seconds", "overtime_seconds"):
-                    if int(stats.get(field_name, 0)) < 0:
-                        raise ValueError("Durata negativa nel backup")
-                totals = stats.get("activity_totals", [])
-                if not isinstance(totals, list):
-                    raise ValueError("Attività del backup non valide")
-                for item in totals:
-                    if not isinstance(item, dict) or int(item.get("work_seconds", 0)) < 0:
-                        raise ValueError("Durata attività non valida")
+            if set(activity["days"]) & set(archived):
+                raise ValueError("Giornata duplicata nello storico e nell'archivio")
+            for group in (activity["days"], archived):
+                for key, stats in group.items():
+                    dt.date.fromisoformat(key)
+                    if not isinstance(stats, dict):
+                        raise ValueError("Giornata del backup non valida")
+                    for field_name in ("work_seconds", "break_seconds", "credited_break_seconds", "overtime_seconds"):
+                        if int(stats.get(field_name, 0)) < 0:
+                            raise ValueError("Durata negativa nel backup")
+                    totals = stats.get("activity_totals", [])
+                    if not isinstance(totals, list):
+                        raise ValueError("Attività del backup non valide")
+                    for item in totals:
+                        if not isinstance(item, dict) or int(item.get("work_seconds", 0)) < 0:
+                            raise ValueError("Durata attività non valida")
         return payload
 
     @staticmethod
