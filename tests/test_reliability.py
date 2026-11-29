@@ -676,5 +676,79 @@ class BackupPeriodTests(unittest.TestCase):
                              "monthly:2026-11")
 
 
+
+class DetailedArchiveTests(unittest.TestCase):
+    def test_old_detail_roundtrip_and_edit_preserve_balance(self):
+        from test_workbreak_guard import set_day
+        import io
+        app = make_app()
+        first = dt.date(2022, 1, 3)
+        app.activity_log["balance_enabled_from"] = first.isoformat()
+        stats = set_day(app, first, day_closed=True, regular_target_at_close=True,
+                        daily_target_seconds=28800, work_seconds=32400,
+                        balance_delta_seconds=3600,
+                        activity_totals=[{"text": "Archived task", "project": "A",
+                                          "work_seconds": 32400, "extra_seconds": 3600}],
+                        activities=[{"text": "Archived task", "project": "A"}] * 501)
+        expected = wg.clone_json_tree(stats)
+        for i in range(1, 731):
+            set_day(app, first + dt.timedelta(days=i), day_closed=True, balance_delta_seconds=0)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(wg, "CONFIG_DIR", root):
+                app._prune_activity_log_for_save()
+                self.assertEqual(len(app.activity_log["days"]), 730)
+                self.assertEqual(app._history_day_stats(first), expected)
+                self.assertIn(first.isoformat(), app._history_day_keys())
+                self.assertEqual(app.month_extra_seconds(2022, 1), 3600)
+                self.assertEqual(app.active_time_balance_seconds(first), 3600)
+                self.assertNotIn(first.isoformat(), app.activity_log["days"])
+                payload = {"backup_format": "workbreak-guard-portable-json", "schema_version": 1,
+                           "data": {"settings.json": {}, "activity-log.json": app._activity_log_snapshot(),
+                                    "runtime-state.json": None}}
+                buffer = io.StringIO()
+                wg.dump_portable_backup(payload, buffer)
+                portable = json.loads(buffer.getvalue())
+                wg.WorkBreakApp._validate_backup_payload(portable)
+                data = portable["data"]["activity-log.json"]
+                self.assertEqual(data["archived_days"][first.isoformat()], expected)
+                self.assertNotIn("archived_day_index", data)
+                with tempfile.TemporaryDirectory() as restored:
+                    with patch.object(wg, "CONFIG_DIR", Path(restored)):
+                        restored_log = wg.materialize_activity_archive(data)
+                        self.assertEqual(wg.load_archived_day(restored_log["archived_day_index"][first.isoformat()]), expected)
+                reopened = app._stats_for(first)
+                self.assertEqual(reopened["work_seconds"], 32400)
+                self.assertNotIn(first.isoformat(), app.activity_log["archived_day_index"])
+                reopened["work_seconds"] += 600
+                reopened["balance_delta_seconds"] += 600
+                app._prune_activity_log_for_save()
+                self.assertEqual(app._history_day_stats(first)["work_seconds"], 33000)
+                self.assertEqual(app.active_time_balance_seconds(first), 4200)
+
+    def test_failed_archive_write_leaves_original_details(self):
+        from test_workbreak_guard import set_day
+        app = make_app()
+        first = dt.date(2022, 1, 3)
+        for i in range(731):
+            set_day(app, first + dt.timedelta(days=i), day_closed=True, balance_delta_seconds=10)
+        with patch.object(wg, "store_archived_day", side_effect=OSError("disk full")):
+            app._prune_activity_log_for_save()
+        self.assertEqual(len(app.activity_log["days"]), 731)
+        self.assertNotIn(first.isoformat(), app.activity_log.get("archived_day_index", {}))
+
+    def test_archive_integrity_and_identifier_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(wg, "CONFIG_DIR", Path(folder)):
+                digest = wg.store_archived_day({"work_seconds": 42})
+                wg.archived_day_path(digest).write_text('{"work_seconds":0}')
+                with self.assertRaises(ValueError):
+                    wg.load_archived_day(digest)
+                self.assertEqual(wg.store_archived_day({"work_seconds": 42}), digest)
+                self.assertEqual(wg.load_archived_day(digest)["work_seconds"], 42)
+                with self.assertRaises(ValueError):
+                    wg.archived_day_path("../settings")
+
+
 if __name__ == "__main__":
     unittest.main()
