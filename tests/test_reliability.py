@@ -816,7 +816,7 @@ class StreamingImportTests(unittest.TestCase):
 
     def test_stream_rejects_duplicate_keys_local_references_and_trailing_data(self):
         import io
-        samples = ['{"data":{"activity-log.json":{"archived_day_index":{}}}}',
+        samples = ['{"data":{"activity-log.json":{"archived_day_index":{"2020-01-01":"invalid"}}}}',
                    '{"data":{"data":1,"data":2}}', '{"data":{"x":1,}}',
                    '{"data":{"x":1e}}']
         for raw in samples:
@@ -844,6 +844,21 @@ class StreamingImportTests(unittest.TestCase):
                 self.assertTrue(wg.recover_pending_restore())
                 log = json.loads(wg.ACTIVITY_LOG_FILE.read_text())
                 self.assertEqual(wg.load_archived_day(log["archived_day_index"]["2020-01-01"])["work_seconds"], 77)
+
+
+
+    def test_empty_legacy_index_is_accepted_but_not_exported(self):
+        import io
+        payload = {"backup_format": "workbreak-guard-portable-json", "schema_version": 1,
+                   "data": {"settings.json": {}, "runtime-state.json": None,
+                            "activity-log.json": {"days": {}, "archived_day_index": {}}}}
+        reader = wg.BackupJSONReader(io.StringIO(json.dumps(payload)), 3)
+        staged = wg.StagedBackup(reader.object())
+        self.assertNotIn("archived_day_index", staged["data"]["activity-log.json"])
+        wg.WorkBreakApp._validate_backup_payload(staged)
+        buffer = io.StringIO()
+        wg.dump_portable_backup(payload, buffer)
+        self.assertNotIn("archived_day_index", json.loads(buffer.getvalue())["data"]["activity-log.json"])
 
 
 class ArchiveMaintenanceTests(unittest.TestCase):
