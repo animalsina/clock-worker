@@ -311,5 +311,48 @@ class NativeSleepTests(unittest.TestCase):
         app._tick_one_second.assert_called_once()
 
 
+
+class TimerPhaseIntegrationTests(unittest.TestCase):
+    def test_work_to_grace_then_pause_and_return_without_double_count(self):
+        from unittest.mock import Mock
+        day = dt.date(2026, 11, 27)
+        now = dt.datetime.combine(day, dt.time(10))
+        app = make_app(current_session="morning", current_session_date=day,
+                       _restored_data_pending_restart=False,
+                       _next_balance_maintenance_monotonic=float("inf"),
+                       call_cycle_hold_active=False, in_overtime=False,
+                       waiting_session_end=False, waiting_grace_choice=False,
+                       waiting_break_start=False, waiting_return=False, in_break=False,
+                       in_grace=False, manual_break=False, manual_open_ended_work=False,
+                       work_remaining=1, clock=Mock(), break_truncated_by_day_end=False,
+                       regular_break_credit_remaining=2, break_credit_eligible_seconds=0,
+                       break_credited_seconds=0, break_elapsed=0, return_overrun_seconds=0,
+                       manual_break_indefinite=False, break_remaining=1)
+        app._check_scheduled_backup = Mock()
+        app._sync_session = Mock()
+        app._cap_work_cycle_to_session_end = Mock()
+        app._check_daily_target_reached = Mock()
+        app._touch_stats = Mock()
+        app._show_grace_choice = lambda: setattr(app, "waiting_grace_choice", True)
+        app._maybe_beep = Mock()
+        app._show_return_activity_prompt = Mock()
+        app._update_return_prompt_timing = Mock()
+        app._tick_one_second(now)
+        self.assertTrue(app.waiting_grace_choice)
+        app._tick_one_second(now)
+        self.assertEqual(app.activity_log["days"][day.isoformat()]["work_seconds"], 2)
+        app.waiting_grace_choice = False
+        app.in_break = True
+        app._tick_one_second(now)
+        self.assertTrue(app.waiting_return)
+        self.assertFalse(app.in_break)
+        app._tick_one_second(now)
+        stats = app.activity_log["days"][day.isoformat()]
+        self.assertEqual(stats["work_seconds"], 2)
+        self.assertEqual(stats["break_seconds"], 2)
+        self.assertEqual(stats["credited_break_seconds"], 2)
+        self.assertEqual(app.return_overrun_seconds, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
