@@ -493,6 +493,133 @@ def dump_portable_backup(payload: dict, handle) -> None:
     handle.write("}}}}")
 
 
+class StagedBackup(dict):
+    """Internal result of the streaming reader; never accepted from JSON directly."""
+
+
+def validate_backup_day(key, stats) -> None:
+    dt.date.fromisoformat(key)
+    if not isinstance(stats, dict):
+        raise ValueError("Giornata del backup non valida")
+    for field in ("work_seconds", "break_seconds", "credited_break_seconds", "overtime_seconds"):
+        if int(stats.get(field, 0)) < 0:
+            raise ValueError("Durata negativa nel backup")
+    totals = stats.get("activity_totals", [])
+    if not isinstance(totals, list):
+        raise ValueError("Attività del backup non valide")
+    for item in totals:
+        if not isinstance(item, dict) or int(item.get("work_seconds", 0)) < 0:
+            raise ValueError("Durata attività non valida")
+
+
+class BackupJSONReader:
+    """Incremental JSON object reader, keeping only one archived day in RAM."""
+    def __init__(self, handle, chunk_size=65536):
+        self.handle = handle
+        self.chunk_size = chunk_size
+        self.buffer = ""
+        self.pos = 0
+        self.eof = False
+        self.decoder = json.JSONDecoder(object_pairs_hook=self.unique_object)
+
+    @staticmethod
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Chiave JSON duplicata")
+            result[key] = value
+        return result
+
+    def refill(self):
+        self.buffer = self.buffer[self.pos:]
+        self.pos = 0
+        chunk = self.handle.read(self.chunk_size)
+        self.eof = not chunk
+        self.buffer += chunk
+        if len(self.buffer) > 128 * 1024 * 1024:
+            raise ValueError("Singolo elemento JSON troppo grande")
+
+    def peek(self):
+        while True:
+            while self.pos < len(self.buffer) and self.buffer[self.pos] in " \t\r\n":
+                self.pos += 1
+            if self.pos < len(self.buffer):
+                return self.buffer[self.pos]
+            if self.eof:
+                return ""
+            self.refill()
+
+    def take(self, token):
+        if self.peek() != token:
+            raise ValueError(f"JSON non valido: atteso {token}")
+        self.pos += 1
+
+    def value(self):
+        self.peek()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.pos)
+                if end < len(self.buffer) and self.buffer[end] in " \t\r\n,}]:":
+                    self.pos = end
+                    return value
+                if end == len(self.buffer) and self.eof:
+                    self.pos = end
+                    return value
+            except json.JSONDecodeError:
+                pass
+            if self.eof:
+                raise ValueError("Valore JSON non valido")
+            self.refill()
+
+    def object(self, path=()):
+        self.take("{")
+        result = {}
+        seen = set()
+        if self.peek() == "}":
+            self.take("}")
+            return result
+        while True:
+            if self.peek() != '"':
+                raise ValueError("Chiave JSON non valida")
+            key = self.value()
+            if key in seen:
+                raise ValueError("Chiave JSON duplicata")
+            seen.add(key)
+            self.take(":")
+            child = path + (key,)
+            if child in (("data",), ("data", "activity-log.json")) and self.peek() == "{":
+                result[key] = self.object(child)
+            elif child == ("data", "activity-log.json", "archived_days"):
+                index = self.object(child)
+                if "archived_day_index" in result:
+                    raise ValueError("Riferimenti archivio duplicati")
+                result["archived_day_index"] = index
+            elif path == ("data", "activity-log.json", "archived_days"):
+                stats = self.value()
+                validate_backup_day(key, stats)
+                result[key] = store_archived_day(stats)
+            else:
+                if child == ("data", "activity-log.json", "archived_day_index"):
+                    raise ValueError("Riferimenti archivio locali non ammessi nel backup")
+                result[key] = self.value()
+            token = self.peek()
+            if token == "}":
+                self.take("}")
+                return result
+            self.take(",")
+
+
+def read_portable_backup(path: Path) -> StagedBackup:
+    """Stage immutable archive objects without changing the live log or journal."""
+    with path.open("r", encoding="utf-8") as handle:
+        reader = BackupJSONReader(handle)
+        payload = StagedBackup(reader.object())
+        if reader.peek():
+            raise ValueError("Dati dopo il documento JSON")
+    return WorkBreakApp._validate_backup_payload(payload)
+
+
 def materialize_activity_archive(log: dict) -> dict:
     """Convert portable archive contents to immutable local files before publishing."""
     result = dict(log)
@@ -7927,24 +8054,18 @@ except BaseException as exc:
             raise ValueError("runtime-state.json non valido")
         if activity is not None:
             archived = activity.get("archived_days", {})
-            if not isinstance(archived, dict) or activity.get("archived_day_index"):
+            index = activity.get("archived_day_index", {})
+            if (not isinstance(archived, dict) or not isinstance(index, dict)
+                    or (index and not isinstance(payload, StagedBackup))):
                 raise ValueError("Il backup deve contenere i dati storici, non riferimenti locali")
-            if set(activity["days"]) & set(archived):
+            if set(activity["days"]) & (set(archived) | set(index)) or set(archived) & set(index):
                 raise ValueError("Giornata duplicata nello storico e nell'archivio")
             for group in (activity["days"], archived):
                 for key, stats in group.items():
-                    dt.date.fromisoformat(key)
-                    if not isinstance(stats, dict):
-                        raise ValueError("Giornata del backup non valida")
-                    for field_name in ("work_seconds", "break_seconds", "credited_break_seconds", "overtime_seconds"):
-                        if int(stats.get(field_name, 0)) < 0:
-                            raise ValueError("Durata negativa nel backup")
-                    totals = stats.get("activity_totals", [])
-                    if not isinstance(totals, list):
-                        raise ValueError("Attività del backup non valide")
-                    for item in totals:
-                        if not isinstance(item, dict) or int(item.get("work_seconds", 0)) < 0:
-                            raise ValueError("Durata attività non valida")
+                    validate_backup_day(key, stats)
+            for key, digest in index.items():
+                dt.date.fromisoformat(key)
+                archived_day_path(digest)
         return payload
 
     @staticmethod
@@ -8026,6 +8147,7 @@ except BaseException as exc:
                 "balance_enabled_from": dt.date.today().isoformat(),
                 "balance_settlements": {},
             }
+        activity = materialize_activity_archive(activity)
         transaction = {"settings.json": restored_settings,
                        "activity-log.json": activity,
                        "runtime-state.json": data.get("runtime-state.json")}
@@ -8054,9 +8176,7 @@ except BaseException as exc:
         try:
             local_path = source.get_path()
             if local_path:
-                payload = self._validate_backup_payload(
-                    json.loads(Path(local_path).read_text(encoding="utf-8"))
-                )
+                payload = read_portable_backup(Path(local_path))
             else:
                 with tempfile.NamedTemporaryFile(
                     prefix="workbreak-guard-restore-",
@@ -8065,9 +8185,7 @@ except BaseException as exc:
                 ) as handle:
                     temp_path = Path(handle.name)
                 self._copy_gio_file_to_local(source, temp_path)
-                payload = self._validate_backup_payload(
-                    json.loads(temp_path.read_text(encoding="utf-8"))
-                )
+                payload = read_portable_backup(temp_path)
             self._confirm_and_apply_restore_payload(payload, parent, source_label)
         except Exception as exc:
             self._show_backup_message(
@@ -8160,9 +8278,7 @@ except BaseException as exc:
                 temp_path = Path(handle.name)
             source = Gio.File.new_for_uri(source_uri)
             self._copy_gio_file_to_local(source, temp_path)
-            payload = self._validate_backup_payload(
-                json.loads(temp_path.read_text(encoding="utf-8"))
-            )
+            payload = read_portable_backup(temp_path)
         except Exception as exc:
             error_text = str(exc).strip() or exc.__class__.__name__
         finally:
