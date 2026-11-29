@@ -72,7 +72,9 @@ def measure_archive_streaming():
                          "activities": [{"text": f"Task {n}", "project": f"P{i % 10}",
                                          "time": key} for n in range(100)]}
                 index[key] = wg.store_archived_day(stats)
-            payload = {"data": {"activity-log.json": {"days": {}, "archived_day_index": index}}}
+            header = {"backup_format": "workbreak-guard-portable-json", "schema_version": 1}
+            payload = {**header, "data": {"settings.json": {}, "runtime-state.json": None,
+                                           "activity-log.json": {"days": {}, "archived_day_index": index}}}
             path = root / "stream.json"
             def peak(fn):
                 tracemalloc.start()
@@ -88,7 +90,8 @@ def measure_archive_streaming():
                     wg.dump_portable_backup(payload, handle)
             eager_path = root / "eager.json"
             def eager():
-                materialized = {"data": {"activity-log.json": {"days": {},
+                materialized = {**header, "data": {"settings.json": {}, "runtime-state.json": None,
+                    "activity-log.json": {"days": {},
                     "archived_days": {key: wg.load_archived_day(digest) for key, digest in index.items()}}}}
                 with eager_path.open("w") as handle:
                     json.dump(materialized, handle, ensure_ascii=False, separators=(",", ":"))
@@ -98,6 +101,24 @@ def measure_archive_streaming():
             print("ARCHIVE_BENCHMARK " + json.dumps({
                 "days": len(index), "events": 20000, "backup_bytes": path.stat().st_size,
                 "streamed": streamed, "eager_reference": hydrated}, sort_keys=True))
+            imports = {}
+            indexes = {}
+            for mode in ("streamed", "eager_reference"):
+                target = root / mode
+                target.mkdir()
+                def import_archive():
+                    if mode == "streamed":
+                        restored = wg.read_portable_backup(path)
+                        indexes[mode] = restored["data"]["activity-log.json"]["archived_day_index"]
+                    else:
+                        restored = wg.WorkBreakApp._validate_backup_payload(json.loads(path.read_text()))
+                        restored_log = wg.materialize_activity_archive(restored["data"]["activity-log.json"])
+                        indexes[mode] = restored_log["archived_day_index"]
+                with patch.object(wg, "CONFIG_DIR", target):
+                    imports[mode] = peak(import_archive)
+            assert indexes["streamed"] == indexes["eager_reference"] == index
+            print("ARCHIVE_IMPORT_BENCHMARK " + json.dumps(imports, sort_keys=True))
+
 
 
 if __name__ == "__main__":
