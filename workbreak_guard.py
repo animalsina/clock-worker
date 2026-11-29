@@ -456,7 +456,10 @@ def dump_portable_backup(payload: dict, handle) -> None:
     log = data["activity-log.json"]
     index = log.get("archived_day_index", {})
     if not index:
-        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        # Never expose internal references, even when empty.
+        portable_log = {key: value for key, value in log.items() if key != "archived_day_index"}
+        portable = {**payload, "data": {**data, "activity-log.json": portable_log}}
+        json.dump(portable, handle, ensure_ascii=False, separators=(",", ":"))
         return
     def dump(value):
         json.dump(value, handle, ensure_ascii=False, separators=(",", ":"))
@@ -601,8 +604,12 @@ class BackupJSONReader:
                 result[key] = store_archived_day(stats)
             else:
                 if child == ("data", "activity-log.json", "archived_day_index"):
-                    raise ValueError("Riferimenti archivio locali non ammessi nel backup")
-                result[key] = self.value()
+                    # Earlier backups could include an empty index. No external
+                    # reference may ever enter the staged restore.
+                    if self.value() != {} or "archived_day_index" in result:
+                        raise ValueError("Riferimenti archivio locali non ammessi nel backup")
+                else:
+                    result[key] = self.value()
             token = self.peek()
             if token == "}":
                 self.take("}")
@@ -8216,34 +8223,43 @@ except BaseException as exc:
         parent: Optional[Gtk.Window],
         source_label: str,
     ) -> None:
-        temp_path: Optional[Path] = None
-        try:
-            local_path = source.get_path()
-            if local_path:
-                payload = read_portable_backup(Path(local_path))
-            else:
-                with tempfile.NamedTemporaryFile(
-                    prefix="workbreak-guard-restore-",
-                    suffix=".json",
-                    delete=False,
-                ) as handle:
-                    temp_path = Path(handle.name)
-                self._copy_gio_file_to_local(source, temp_path)
-                payload = read_portable_backup(temp_path)
-            self._confirm_and_apply_restore_payload(payload, parent, source_label)
-        except Exception as exc:
-            self._show_backup_message(
-                parent,
-                "Ci sono stati problemi",
-                f"Ripristino non riuscito: {exc}",
-                error=True,
-            )
-        finally:
-            if temp_path is not None:
-                try:
+        if getattr(self, "_google_restore_busy", False) or self._restored_data_pending_restart:
+            self._show_backup_message(parent, "Ripristino già in corso", "Attendi il termine del ripristino.")
+            return
+        self._set_google_restore_busy(parent, True)
+        def worker():
+            temp_path = None
+            payload = None
+            error = ""
+            try:
+                local_path = source.get_path()
+                if local_path:
+                    payload = read_portable_backup(Path(local_path))
+                else:
+                    with tempfile.NamedTemporaryFile(prefix="workbreak-guard-restore-", suffix=".json", delete=False) as handle:
+                        temp_path = Path(handle.name)
+                    self._copy_gio_file_to_local(source, temp_path)
+                    payload = read_portable_backup(temp_path)
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+            finally:
+                if temp_path is not None:
                     temp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            def finish():
+                try:
+                    if error:
+                        self._show_backup_message(parent, "Ci sono stati problemi", f"Ripristino non riuscito: {error}", error=True)
+                    elif not self._restored_data_pending_restart and not getattr(self, "_quitting", False):
+                        self._confirm_and_apply_restore_payload(payload, parent, source_label)
+                finally:
+                    self._set_google_restore_busy(parent, False)
+                return False
+            GLib.idle_add(finish)
+        try:
+            threading.Thread(target=worker, daemon=True, name="wbg-local-restore").start()
+        except RuntimeError as exc:
+            self._set_google_restore_busy(parent, False)
+            self._show_backup_message(parent, "Ripristino non riuscito", str(exc), error=True)
 
     def restore_from_backup(
         self, parent: Optional[Gtk.Window] = None
@@ -8346,8 +8362,8 @@ except BaseException as exc:
         payload: Optional[dict],
         error_text: str,
     ) -> bool:
-        self._set_google_restore_busy(parent, False)
         if error_text or payload is None:
+            self._set_google_restore_busy(parent, False)
             self._show_backup_message(
                 parent,
                 "Backup Google Drive non trovato",
@@ -8359,7 +8375,11 @@ except BaseException as exc:
             )
             return False
 
-        self._confirm_and_apply_restore_payload(payload, parent, source_label)
+        try:
+            if not self._restored_data_pending_restart and not getattr(self, "_quitting", False):
+                self._confirm_and_apply_restore_payload(payload, parent, source_label)
+        finally:
+            self._set_google_restore_busy(parent, False)
         return False
 
     def _confirm_and_apply_restore_payload(
