@@ -13,7 +13,7 @@ jobs:
       - name: Install GTK runtime
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
+          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 xvfb xauth
       - name: Compile Python and check shell syntax
         run: |
           /usr/bin/python3 -m py_compile workbreak_guard.py tests/*.py
@@ -21,4 +21,4 @@ jobs:
       - name: Run regression suite in isolated home
         run: |
           export HOME="$(mktemp -d)"
-          /usr/bin/python3 -m unittest discover -s tests -v
+          xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -v
