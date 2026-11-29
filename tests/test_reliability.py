@@ -237,5 +237,79 @@ class IntegrationRegressionTests(unittest.TestCase):
             self.assertEqual(recovery.stat().st_mode & 0o777, 0o600)
 
 
+
+class RestoreJournalTests(unittest.TestCase):
+    def test_interrupted_restore_is_replayed_on_next_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            paths = {"CONFIG_FILE": root / "settings.json",
+                     "ACTIVITY_LOG_FILE": root / "activity-log.json",
+                     "RUNTIME_STATE_FILE": root / "runtime-state.json",
+                     "RESTORE_JOURNAL_FILE": root / "restore-pending.json"}
+            transaction = {"settings.json": {"work_minutes": 30},
+                           "activity-log.json": {"days": {}},
+                           "runtime-state.json": {"schema_version": 9}}
+            with patch.multiple(wg, **paths):
+                wg.write_private_json(wg.RESTORE_JOURNAL_FILE, transaction)
+                real_write = wg.write_private_json
+                def interrupted(path, payload, **kwargs):
+                    if path == wg.ACTIVITY_LOG_FILE:
+                        raise OSError("simulated disk failure")
+                    real_write(path, payload, **kwargs)
+                with patch.object(wg, "write_private_json", side_effect=interrupted):
+                    with self.assertRaises(OSError):
+                        wg.recover_pending_restore()
+                self.assertTrue(wg.RESTORE_JOURNAL_FILE.exists())
+                self.assertTrue(wg.recover_pending_restore())
+                self.assertFalse(wg.recover_pending_restore())
+                self.assertEqual(json.loads(wg.CONFIG_FILE.read_text()), transaction["settings.json"])
+                self.assertEqual(json.loads(wg.ACTIVITY_LOG_FILE.read_text()), transaction["activity-log.json"])
+                self.assertEqual(json.loads(wg.RUNTIME_STATE_FILE.read_text()), transaction["runtime-state.json"])
+
+    def test_journal_removes_old_runtime_when_backup_has_none(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_FILE=root/"settings.json", ACTIVITY_LOG_FILE=root/"activity-log.json",
+                                RUNTIME_STATE_FILE=root/"runtime-state.json", RESTORE_JOURNAL_FILE=root/"restore-pending.json"):
+                wg.write_private_json(wg.RUNTIME_STATE_FILE, {"old": True})
+                wg.write_private_json(wg.RESTORE_JOURNAL_FILE, {"settings.json": {},
+                                      "activity-log.json": {"days": {}}, "runtime-state.json": None})
+                self.assertTrue(wg.recover_pending_restore())
+                self.assertFalse(wg.RUNTIME_STATE_FILE.exists())
+
+    def test_invalid_backup_day_rejected_before_restore(self):
+        payload = {"backup_format": "workbreak-guard-portable-json", "schema_version": 1,
+                   "data": {"settings.json": {}, "activity-log.json": {"days": {
+                       "2026-11-27": {"work_seconds": -1}}}}}
+        with self.assertRaises(ValueError):
+            wg.WorkBreakApp._validate_backup_payload(payload)
+
+
+class NativeSleepTests(unittest.TestCase):
+    def test_sleep_freezes_timer_and_resume_drops_elapsed_gap(self):
+        from unittest.mock import Mock
+        app = make_app(_restored_data_pending_restart=False,
+                       slack_call_end_missing_since=None,
+                       _tick_last_mono=10.0, _tick_last_wall=100.0, _tick_remainder=0.5)
+        app._tick_one_second = Mock(return_value=True)
+        app._save_activity_log = Mock()
+        app._save_runtime_state = Mock()
+        with patch.object(wg.time, "monotonic", return_value=11.0), patch.object(wg.time, "time", return_value=101.0):
+            app._on_prepare_for_sleep(None, None, None, None, None, wg.GLib.Variant("(b)", (True,)))
+        self.assertTrue(app._system_sleeping)
+        app._save_activity_log.assert_called_once()
+        app._save_runtime_state.assert_called_once_with(force=True)
+        with patch.object(wg.time, "monotonic", return_value=12.0), patch.object(wg.time, "time", return_value=102.0):
+            app.tick()
+        app._tick_one_second.assert_not_called()
+        with patch.object(wg.time, "monotonic", return_value=13.0), patch.object(wg.time, "time", return_value=1000.0):
+            app._on_prepare_for_sleep(None, None, None, None, None, wg.GLib.Variant("(b)", (False,)))
+            app.tick()
+        app._tick_one_second.assert_not_called()
+        with patch.object(wg.time, "monotonic", return_value=14.0), patch.object(wg.time, "time", return_value=1001.0):
+            app.tick()
+        app._tick_one_second.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
