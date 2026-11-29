@@ -496,5 +496,51 @@ class HistoricalPolicyTests(unittest.TestCase):
         self.assertEqual(len(snapshot["days"]), 1)
 
 
+
+class RuntimeIOTests(unittest.TestCase):
+    def test_identical_committed_runtime_skips_periodic_disk_write(self):
+        from unittest.mock import Mock
+        app = make_app(_runtime_write_lock=threading.Lock(), _runtime_write_busy=False,
+                       _runtime_write_generation=1, runtime_save_counter=4,
+                       _last_committed_runtime={"phase": "work", "work_remaining": 42})
+        # make_app replaces runtime methods for other tests; invoke the real one.
+        app._runtime_state_payload = Mock(return_value={"phase": "work", "work_remaining": 42,
+                                                       "saved_at": "new timestamp"})
+        app._queue_runtime_state_write = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "runtime.json"
+            path.write_text("{}")
+            with patch.object(wg, "RUNTIME_STATE_FILE", path):
+                wg.WorkBreakApp._save_runtime_state(app)
+                app._queue_runtime_state_write.assert_not_called()
+                app.runtime_save_counter = 4
+                app._runtime_state_payload.return_value["work_remaining"] = 41
+                wg.WorkBreakApp._save_runtime_state(app)
+                app._queue_runtime_state_write.assert_called_once()
+
+    def test_custom_holiday_is_not_regular_target(self):
+        app = make_app()
+        day = dt.date(2026, 11, 27)
+        app.settings.custom_holidays = [day.isoformat()]
+        self.assertFalse(app.day_has_regular_target(day))
+
+    def test_settlement_before_activation_is_skipped(self):
+        app = make_app()
+        app.activity_log["balance_enabled_from"] = "2026-11-15"
+        app.activity_log["balance_settlements"] = {}
+        app.settings.extra_closure_day = 1
+        app.settings.extra_closure_weekday = 0
+        app._ensure_due_balance_settlements(dt.date(2026, 12, 10))
+        self.assertNotIn("2026-11", app.activity_log["balance_settlements"])
+        self.assertIn("2026-12", app.activity_log["balance_settlements"])
+
+    def test_invalid_settlement_does_not_break_balance(self):
+        app = make_app()
+        app.activity_log["balance_settlements"] = {
+            "bad": {"closure_date": "2026-11-01", "closed_extra_seconds": "invalid"},
+            "valid": {"closure_date": "2026-11-02", "closed_extra_seconds": 120}}
+        self.assertEqual(app._settled_balance_seconds_through(dt.date(2026, 11, 27)), 120)
+
+
 if __name__ == "__main__":
     unittest.main()
