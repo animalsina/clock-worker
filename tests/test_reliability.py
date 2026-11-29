@@ -542,5 +542,48 @@ class RuntimeIOTests(unittest.TestCase):
         self.assertEqual(app._settled_balance_seconds_through(dt.date(2026, 11, 27)), 120)
 
 
+
+class InstanceLockTests(unittest.TestCase):
+    def test_second_process_cannot_acquire_lock_and_can_after_release(self):
+        import os
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            lock = root / "instance.lock"
+            probe = ("import fcntl, os, sys; "
+                     "fd=os.open(sys.argv[1], os.O_RDWR); "
+                     "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)")
+            with patch.multiple(wg, CONFIG_DIR=root, INSTANCE_LOCK_FILE=lock):
+                fd = wg.acquire_instance_lock()
+                self.assertIsNotNone(fd)
+                try:
+                    self.assertIsNone(wg.acquire_instance_lock())
+                    result = subprocess.run([sys.executable, "-c", probe, str(lock)],
+                                            capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+                finally:
+                    os.close(fd)
+                result = subprocess.run([sys.executable, "-c", probe, str(lock)],
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 0)
+
+    def test_restart_inherits_existing_lock(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.multiple(wg, CONFIG_DIR=root, INSTANCE_LOCK_FILE=root/"instance.lock"):
+                fd = wg.acquire_instance_lock()
+                try:
+                    os.set_inheritable(fd, True)
+                    with patch.dict(os.environ, {"WBG_RESTART_LOCK_FD": str(fd)}):
+                        self.assertEqual(wg.acquire_instance_lock(), fd)
+                        self.assertFalse(os.get_inheritable(fd))
+                        self.assertIsNone(wg.acquire_instance_lock())
+                finally:
+                    os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()
