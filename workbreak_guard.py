@@ -13184,6 +13184,18 @@ except BaseException as exc:
 def acquire_instance_lock() -> Optional[int]:
     """Hold one advisory lock per configuration directory for the process lifetime."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inherited = os.environ.pop("WBG_RESTART_LOCK_FD", "")
+    if inherited:
+        try:
+            fd = int(inherited)
+            descriptor = os.fstat(fd)
+            target = INSTANCE_LOCK_FILE.stat()
+            if (descriptor.st_dev, descriptor.st_ino) == (target.st_dev, target.st_ino):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(fd, False)
+                return fd
+        except (ValueError, OSError):
+            pass
     fd = os.open(INSTANCE_LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -13250,12 +13262,22 @@ def main() -> int:
         if change_activity_requested:
             GLib.idle_add(app.request_activity_prompt)
         app.run()
+        if not getattr(app, "_restored_data_pending_restart", False):
+            app._save_activity_log_sync_for_exit()
+            app._save_runtime_state_sync_for_exit()
         # A restore restart is executed only after the old GTK loop stops.
         if getattr(app, "_restart_requested", False):
             app._release_sleep_inhibitor()
             app._stop_slack_notification_monitor()
             app._remove_pid_file()
-            os.execv(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"])
+            os.set_inheritable(lock_fd, True)
+            env = dict(os.environ, WBG_RESTART_LOCK_FD=str(lock_fd))
+            try:
+                os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"], env)
+            except OSError as exc:
+                os.set_inheritable(lock_fd, False)
+                print(f"Riavvio non riuscito: {exc}. Ripristino conservato.", file=sys.stderr)
+                return 1
         return 0
     finally:
         # Unregister callbacks that could otherwise write after lock release.
