@@ -7203,7 +7203,8 @@ def write_remote(local_path, remote_uri):
         if not missing:
             raise
 
-    stream = destination.create(Gio.FileCreateFlags.PRIVATE, None)
+    # Remote permissions are defined by the mounted account/backend.
+    stream = destination.create(Gio.FileCreateFlags.NONE, None)
     upload_stream(local_path, stream)
     verify_remote(local_path, remote_uri)
 
@@ -11118,10 +11119,12 @@ except BaseException as exc:
         stats.setdefault("day_closed", False)
         stats.setdefault("close_choice", "")
         stats.setdefault("balance_delta_seconds", None)
-        special_reason = self.special_workday_reason(day)
-        if special_reason:
-            stats["special_workday"] = True
-            stats["special_workday_label"] = special_reason
+        # Do not let later calendar changes relabel a finalized historical day.
+        if not (stats.get("day_closed") and day < dt.date.today()):
+            special_reason = self.special_workday_reason(day)
+            if special_reason:
+                stats["special_workday"] = True
+                stats["special_workday_label"] = special_reason
         return stats
 
     def _ensure_target_snapshot(self, day: dt.date, stats: Optional[dict] = None, overwrite: bool = False) -> dict:
