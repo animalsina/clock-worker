@@ -84,6 +84,13 @@ run_system_command() {
     "$@"
 }
 
+# Validate source before interrupting an existing instance.
+SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
+run_system_command "$SYSTEM_PYTHON" -I -c 'import sys, gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$SOURCE_DIR/workbreak_guard.py"
+mkdir -p "$(dirname "$PID_FILE")"
+exec 8>"$(dirname "$PID_FILE")/install.lock"
+flock -n 8 || { echo "Un'altra installazione è in corso." >&2; exit 1; }
+
 # Individua l'istanza tramite PID file e, come fallback, tramite riga comando.
 # Il vecchio controllo sul solo percorso installato non riconosceva sempre le
 # istanze avviate da launcher, terminale o da una versione precedente.
@@ -99,10 +106,11 @@ add_running_pid() {
     process_name="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
     [[ "$process_name" == python* ]] || return 0
   fi
-  if [[ -r "/proc/$pid/cmdline" ]]; then
-    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
-    [[ "$cmdline" == *"workbreak_guard.py"* ]] || return 0
-  fi
+  # Never terminate another user's or another HOME/profile's process.
+  [[ -r "/proc/$pid/cmdline" && -r "/proc/$pid/environ" ]] || return 0
+  [[ "$(stat -c %u "/proc/$pid" 2>/dev/null || true)" == "$(id -u)" ]] || return 0
+  tr '\0' '\n' < "/proc/$pid/environ" | grep -Fx "HOME=$HOME" >/dev/null || return 0
+  tr '\0' '\n' < "/proc/$pid/cmdline" | grep -E '(^|/)workbreak_guard\.py$' >/dev/null || return 0
   [[ -n "${SEEN_PIDS[$pid]:-}" ]] && return 0
   SEEN_PIDS[$pid]="1"
   RUNNING_PIDS+=("$pid")
@@ -120,10 +128,10 @@ fi
 if (( ${#RUNNING_PIDS[@]} > 0 )); then
   echo "Chiudo la versione precedente di $APP_NAME…"
   kill "${RUNNING_PIDS[@]}" 2>/dev/null || true
-  for _ in {1..50}; do
+  for _ in {1..150}; do
     still_running="0"
     for pid in "${RUNNING_PIDS[@]}"; do
-      if kill -0 "$pid" 2>/dev/null; then
+      if kill -0 "$pid" 2>/dev/null && [[ "$(ps -o stat= -p "$pid" 2>/dev/null || true)" != Z* ]]; then
         still_running="1"
         break
       fi
@@ -131,15 +139,23 @@ if (( ${#RUNNING_PIDS[@]} > 0 )); then
     [[ "$still_running" == "0" ]] && break
     sleep 0.1
   done
-  for pid in "${RUNNING_PIDS[@]}"; do
-    kill -9 "$pid" 2>/dev/null || true
-  done
+  if [[ "$still_running" == "1" ]]; then
+    echo "La versione precedente non si è chiusa: aggiornamento annullato per proteggere i dati." >&2
+    exit 1
+  fi
 fi
 
+# Block new candidate instances during replacement.
+exec 9>>"$(dirname "$PID_FILE")/instance.lock"
+flock -n 9 || { echo "Applicazione ancora in esecuzione: aggiornamento annullato." >&2; exit 1; }
+chmod 600 "$(dirname "$PID_FILE")/instance.lock" "$(dirname "$PID_FILE")/install.lock"
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$APP_DIR" "$AUTOSTART_DIR"
-SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
-cp "$SOURCE_DIR/workbreak_guard.py" "$INSTALL_DIR/workbreak_guard.py"
-chmod +x "$INSTALL_DIR/workbreak_guard.py"
+staged="$(mktemp "$INSTALL_DIR/.workbreak_guard.XXXXXX")"
+trap 'rm -f "$staged"' EXIT
+cp "$SOURCE_DIR/workbreak_guard.py" "$staged"
+chmod +x "$staged"
+mv -f "$staged" "$INSTALL_DIR/workbreak_guard.py"
+trap - EXIT
 for legal_file in LICENSE AUTHORS.md NOTICE; do
   if [[ -f "$SOURCE_DIR/$legal_file" ]]; then
     cp "$SOURCE_DIR/$legal_file" "$INSTALL_DIR/$legal_file"
@@ -287,18 +303,19 @@ echo "Comandi autostart: $APP_ID --enable-autostart | --disable-autostart | --st
 echo "Cambio attività: Ctrl+Alt+Q oppure $APP_ID --change-activity"
 echo "Impostazioni: ~/.config/$APP_ID/settings.json o finestra Impostazioni dell'app"
 
+flock -u 9
+exec 9>&-
 if [[ "$START_AFTER_INSTALL" == "1" ]]; then
   mkdir -p "$(dirname "$START_LOG")"
-  rm -f "$PID_FILE"
   {
     printf '=== Avvio installazione %s ===\n' "$(date --iso-8601=seconds 2>/dev/null || date)"
     printf 'Python: %s\n' "$SYSTEM_PYTHON"
   } >"$START_LOG"
   echo "Avvio la versione appena installata…"
   if [[ -x /usr/bin/setsid ]]; then
-    nohup /usr/bin/setsid "$BIN_DIR/$APP_ID" --autostart </dev/null >>"$START_LOG" 2>&1 &
+    nohup /usr/bin/setsid "$BIN_DIR/$APP_ID" --autostart 8>&- </dev/null >>"$START_LOG" 2>&1 &
   else
-    nohup "$BIN_DIR/$APP_ID" --autostart </dev/null >>"$START_LOG" 2>&1 &
+    nohup "$BIN_DIR/$APP_ID" --autostart 8>&- </dev/null >>"$START_LOG" 2>&1 &
   fi
 
   started="0"
