@@ -617,5 +617,64 @@ class SlackSuspendTests(unittest.TestCase):
                                7200, delta=1)
 
 
+
+class MonthlySettlementTests(unittest.TestCase):
+    def test_monthly_payout_and_deficit_are_not_counted_twice(self):
+        from test_workbreak_guard import set_day
+        app = make_app()
+        app.activity_log["balance_enabled_from"] = "2026-08-01"
+        app.settings.extra_closure_day = 1
+        app.settings.extra_closure_weekday = 0
+        positive = set_day(app, dt.date(2026, 8, 28), day_closed=True,
+                           balance_delta_seconds=3600)
+        set_day(app, dt.date(2026, 9, 8), day_closed=True, balance_delta_seconds=-1800)
+        app._ensure_due_balance_settlements(dt.date(2026, 10, 6))
+        self.assertEqual(app.closed_balance_extra_seconds(2026, 9), 3600)
+        self.assertEqual(app.closed_balance_extra_seconds(2026, 10), 0)
+        self.assertEqual(app.active_time_balance_seconds(dt.date(2026, 10, 6)), -1800)
+        app._ensure_due_balance_settlements(dt.date(2026, 10, 6))
+        self.assertEqual(app.active_time_balance_seconds(dt.date(2026, 10, 6)), -1800)
+        # A historical correction changes the current balance, not past payouts.
+        positive["balance_delta_seconds"] = 4200
+        self.assertEqual(app.closed_balance_extra_seconds(2026, 9), 3600)
+        self.assertEqual(app.active_time_balance_seconds(dt.date(2026, 10, 6)), -1200)
+
+
+class AudioHelperIntegrationTests(unittest.TestCase):
+    def test_real_subprocess_detects_slack_and_rejects_malformed_output(self):
+        import os
+        app = make_app()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pactl = root / "pactl"
+            pw_dump = root / "pw-dump"
+            def executable(path, payload):
+                path.write_text("#!/usr/bin/python3\nprint(" + repr(json.dumps(payload)) + ")\n")
+                path.chmod(0o700)
+            executable(pactl, [{"properties": {"application.name": "Slack"}}])
+            executable(pw_dump, [])
+            with patch.object(wg.shutil, "which", side_effect=lambda name: str(root/name)):
+                detected, detail = app._detect_slack_microphone_stream()
+                self.assertTrue(detected, detail)
+                executable(pactl, {"malformed": True})
+                executable(pw_dump, [{"info": {"props": {"media.class": "Stream/Input/Audio",
+                                                          "application.name": "Slack"}}}])
+                detected, detail = app._detect_slack_microphone_stream()
+                self.assertTrue(detected, detail)
+                executable(pw_dump, {"malformed": True})
+                detected, detail = app._detect_slack_microphone_stream()
+                self.assertFalse(detected)
+                self.assertTrue(detail.startswith("Rilevamento non riuscito:"), detail)
+
+
+class BackupPeriodTests(unittest.TestCase):
+    def test_schedule_key_uses_captured_date_and_settings(self):
+        app = make_app()
+        original = wg.Settings(google_drive_backup_frequency="monthly")
+        with patch.object(wg.Settings, "load", side_effect=AssertionError("must not reread settings")):
+            self.assertEqual(app._current_backup_schedule_key(dt.datetime(2026, 11, 30, 23, 59), original),
+                             "monthly:2026-11")
+
+
 if __name__ == "__main__":
     unittest.main()
