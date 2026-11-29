@@ -123,5 +123,81 @@ class BackupRetryTests(unittest.TestCase):
             app._check_scheduled_backup(now)
         self.assertEqual(len(captured), 2)
 
+
+class TimerRegressionTests(unittest.TestCase):
+    def test_fractional_delays_accumulate_without_drift(self):
+        steps, rest = wg.elapsed_tick_budget(10, 100, 10.75, 100.75)
+        self.assertEqual(steps, 0)
+        steps, rest = wg.elapsed_tick_budget(10.75, 100.75, 12.5, 102.5, rest)
+        self.assertEqual(steps, 2)
+        self.assertAlmostEqual(rest, 0.5)
+
+    def test_suspend_and_clock_jump_do_not_add_work(self):
+        for current_mono, current_wall in [(70, 160), (11, 3600), (11, 90), (9, 99)]:
+            with self.subTest(mono=current_mono, wall=current_wall):
+                self.assertEqual(wg.elapsed_tick_budget(10, 100, current_mono, current_wall, 0.9), (0, 0.0))
+
+    def test_tick_replays_short_delay_and_skips_suspend(self):
+        app = make_app(_tick_last_mono=10.0, _tick_last_wall=100.0,
+                       _tick_remainder=0.0)
+        from unittest.mock import Mock
+        app._tick_one_second = Mock(return_value=True)
+        with patch.object(wg.time, "monotonic", return_value=13.0), patch.object(wg.time, "time", return_value=103.0):
+            self.assertTrue(app.tick())
+        self.assertEqual(app._tick_one_second.call_count, 3)
+        with patch.object(wg.time, "monotonic", return_value=100.0), patch.object(wg.time, "time", return_value=1000.0):
+            app.tick()
+        self.assertEqual(app._tick_one_second.call_count, 3)
+
+    def test_invalid_runtime_schema_preserves_original(self):
+        app = make_app(_runtime_write_lock=threading.Lock(),
+                       _runtime_write_generation=0, _runtime_write_pending=None)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "runtime.json"
+            original = '{"schema_version":"broken"}'
+            path.write_text(original)
+            with patch.object(wg, "RUNTIME_STATE_FILE", path):
+                self.assertFalse(app._restore_runtime_state(dt.datetime(2026, 11, 27, 10)))
+            self.assertFalse(path.exists())
+            files = list(path.parent.glob("runtime.json.broken.*.json"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_text(), original)
+
+
+class AccountingAndRestoreTests(unittest.TestCase):
+    def test_calendar_change_reallocates_existing_extra_to_tasks(self):
+        from test_workbreak_guard import set_day
+        day = dt.date(2026, 11, 27)
+        app = make_app(settings_window=None)
+        stats = set_day(app, day, work_seconds=3600, activity_totals=[
+            {"text": "Sviluppo", "project": "Test", "work_seconds": 3000, "extra_seconds": 0}
+        ])
+        settings = wg.Settings(custom_days_off=[{"start": day.isoformat(), "end": day.isoformat(), "kind": "vacation"}])
+        app.apply_calendar_settings(settings)
+        self.assertEqual(stats["activity_totals"][0]["extra_seconds"], 3000)
+        self.assertEqual(stats["unclassified_extra_seconds"], 600)
+        self.assertEqual(stats["work_seconds"], 3600)
+
+    def test_restore_safety_contains_live_not_stale_state(self):
+        app = make_app()
+        app.activity_log["days"]["2026-11-27"] = {"work_seconds": 42}
+        app._runtime_state_payload = lambda: {"work_remaining": 10}
+        app._build_backup_payload = lambda _kind: {"data": {"activity-log.json": {}, "runtime-state.json": {}}}
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(wg, "RESTORE_SAFETY_DIR", Path(folder)):
+                path = app._write_local_restore_safety_backup()
+            data = json.loads(path.read_text())["data"]
+            self.assertEqual(data["activity-log.json"]["days"]["2026-11-27"]["work_seconds"], 42)
+            self.assertEqual(data["runtime-state.json"]["work_remaining"], 10)
+
+    def test_stale_audio_probe_ignored_after_settings_change(self):
+        app = make_app(_slack_detection_generation=3, slack_call_stream_present=True,
+                       slack_call_last_detection_detail="current")
+        app.settings.slack_call_tracking_enabled = True
+        app._apply_slack_call_detection(False, "old probe", generation=2)
+        self.assertTrue(app.slack_call_stream_present)
+        self.assertEqual(app.slack_call_last_detection_detail, "current")
+
+
 if __name__ == "__main__":
     unittest.main()
