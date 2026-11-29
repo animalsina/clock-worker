@@ -610,6 +610,50 @@ class BackupJSONReader:
             self.take(",")
 
 
+def archive_space_status(*, cleanup: bool = False, min_age_days: int = 30) -> dict:
+    """Offline-only maintenance. Never remove referenced objects or pending restores."""
+    if RESTORE_JOURNAL_FILE.exists():
+        raise RuntimeError("Ripristino pendente: riavvia prima della manutenzione")
+    log = json.loads(ACTIVITY_LOG_FILE.read_text(encoding="utf-8"))
+    if not isinstance(log, dict) or not isinstance(log.get("days"), dict):
+        raise ValueError("Storico operativo non valido")
+    index = log.get("archived_day_index", {})
+    if not isinstance(index, dict):
+        raise ValueError("Indice archivio non valido")
+    referenced = set()
+    for key, digest in index.items():
+        dt.date.fromisoformat(key)
+        load_archived_day(digest)
+        referenced.add(digest)
+    folder = CONFIG_DIR / "history-archive"
+    if folder.is_symlink():
+        raise ValueError("Directory archivio non valida")
+    cutoff = time.time() - max(30, min_age_days) * 86400
+    report = {"referenced": len(referenced), "referenced_bytes": 0,
+              "unreferenced": 0, "unreferenced_bytes": 0,
+              "eligible": 0, "eligible_bytes": 0, "removed": 0}
+    for path in folder.glob("*.json"):
+        if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+            continue
+        info = path.stat()
+        if path.stem in referenced:
+            report["referenced_bytes"] += info.st_size
+            continue
+        report["unreferenced"] += 1
+        report["unreferenced_bytes"] += info.st_size
+        if info.st_mtime <= cutoff:
+            # Only remove verified archive objects, never arbitrary JSON files.
+            load_archived_day(path.stem)
+            report["eligible"] += 1
+            report["eligible_bytes"] += info.st_size
+            if cleanup:
+                path.unlink()
+                report["removed"] += 1
+    if cleanup and report["removed"]:
+        sync_directory(folder)
+    return report
+
+
 def read_portable_backup(path: Path) -> StagedBackup:
     """Stage immutable archive objects without changing the live log or journal."""
     with path.open("r", encoding="utf-8") as handle:
@@ -13488,6 +13532,21 @@ def main() -> int:
     if "--status-autostart" in sys.argv:
         print("enabled" if is_autostart_enabled() else "disabled")
         return 0
+    if "--archive-status" in sys.argv or "--archive-cleanup" in sys.argv:
+        fd = None
+        try:
+            fd = acquire_instance_lock()
+            if fd is None:
+                raise RuntimeError("Chiudi WorkBreak Guard prima della manutenzione")
+            cleanup = "--archive-cleanup" in sys.argv and "--apply" in sys.argv
+            print(json.dumps(archive_space_status(cleanup=cleanup), indent=2))
+            return 0
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            print(f"Manutenzione archivio non riuscita: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if fd is not None:
+                os.close(fd)
     if "--export-archived-day" in sys.argv:
         try:
             key = sys.argv[sys.argv.index("--export-archived-day") + 1]
