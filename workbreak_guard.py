@@ -4467,7 +4467,7 @@ class WorkBreakApp:
         self._system_sleeping = False
         self._sleep_bus = None
         self._sleep_subscription = 0
-        Gio.bus_get(Gio.BusType.SYSTEM, None, self._connect_sleep_monitor)
+        Gio.bus_get(Gio.BusType.SYSTEM, None, self._connect_sleep_monitor, None)
         GLib.timeout_add_seconds(1, self.tick)
         GLib.timeout_add_seconds(1, self._schedule_slack_call_detection)
         GLib.timeout_add(250, self._ui_heartbeat)
@@ -5274,7 +5274,9 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             return False, f"Rilevamento non riuscito: {exc}"
 
     def _schedule_slack_call_detection(self) -> bool:
-        if not self.settings.slack_call_tracking_enabled:
+        if (getattr(self, "_system_sleeping", False)
+                or getattr(self, "_restored_data_pending_restart", False)
+                or not self.settings.slack_call_tracking_enabled):
             return True
         self._ensure_slack_notification_monitor()
         now_mono = time.monotonic()
@@ -5317,6 +5319,8 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         self, detected: bool, detail: str, generation: Optional[int] = None
     ) -> bool:
         self._slack_detection_busy = False
+        if getattr(self, "_restored_data_pending_restart", False) or getattr(self, "_system_sleeping", False):
+            return False
         if generation is not None and generation != getattr(self, "_slack_detection_generation", 0):
             return False
         self.slack_call_last_detection_detail = detail
@@ -7696,6 +7700,11 @@ except BaseException as exc:
         runtime = data.get("runtime-state.json")
         if not isinstance(settings, dict):
             raise ValueError("settings.json mancante o non valido")
+        candidate = Settings()
+        for key, value in settings.items():
+            if key in Settings.__dataclass_fields__:
+                setattr(candidate, key, value)
+        candidate.sanitize()
         if activity is not None and (
             not isinstance(activity, dict)
             or not isinstance(activity.get("days"), dict)
@@ -7703,6 +7712,20 @@ except BaseException as exc:
             raise ValueError("activity-log.json non valido")
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError("runtime-state.json non valido")
+        if activity is not None:
+            for key, stats in activity["days"].items():
+                dt.date.fromisoformat(key)
+                if not isinstance(stats, dict):
+                    raise ValueError("Giornata del backup non valida")
+                for field_name in ("work_seconds", "break_seconds", "credited_break_seconds", "overtime_seconds"):
+                    if int(stats.get(field_name, 0)) < 0:
+                        raise ValueError("Durata negativa nel backup")
+                totals = stats.get("activity_totals", [])
+                if not isinstance(totals, list):
+                    raise ValueError("Attività del backup non valide")
+                for item in totals:
+                    if not isinstance(item, dict) or int(item.get("work_seconds", 0)) < 0:
+                        raise ValueError("Durata attività non valida")
         return payload
 
     @staticmethod
@@ -9317,7 +9340,7 @@ except BaseException as exc:
         self.waiting_grace_choice = False
         self._show_stop_alert(immediate=True)
 
-    def _connect_sleep_monitor(self, _source, result) -> None:
+    def _connect_sleep_monitor(self, _source, result, _data=None) -> None:
         try:
             self._sleep_bus = Gio.bus_get_finish(result)
             self._sleep_subscription = self._sleep_bus.signal_subscribe(
@@ -9333,12 +9356,19 @@ except BaseException as exc:
                               _interface, _signal, parameters, _data=None) -> None:
         sleeping, = parameters.unpack()
         self._system_sleeping = bool(sleeping)
+        self._slack_detection_generation = getattr(self, "_slack_detection_generation", 0) + 1
+        self._slack_next_detection_monotonic = 0.0
         self._tick_last_mono = time.monotonic()
         self._tick_last_wall = time.time()
         self._tick_remainder = 0.0
         if sleeping and not self._restored_data_pending_restart:
             self._save_activity_log()
             self._save_runtime_state(force=True)
+        elif not sleeping:
+            # Absence retention must not expire solely because the machine slept.
+            if self.slack_call_end_missing_since is not None:
+                self.slack_call_end_missing_since = time.monotonic()
+                self.slack_call_end_missing_wall_at = dt.datetime.now()
 
     def tick(self) -> bool:
         current_mono = time.monotonic()
@@ -12864,6 +12894,11 @@ except BaseException as exc:
         if self._sleep_bus is not None and self._sleep_subscription:
             self._sleep_bus.signal_unsubscribe(self._sleep_subscription)
             self._sleep_subscription = 0
+        if self._restored_data_pending_restart:
+            self._stop_slack_notification_monitor()
+            self._remove_pid_file()
+            Gtk.main_quit()
+            return
         self._activity_save_generation += 1
         self._write_activity_generation(self._activity_save_generation)
         self._stop_slack_notification_monitor()
