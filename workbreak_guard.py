@@ -6468,6 +6468,31 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             return
         self.settings_window = SettingsWindow(self)
 
+    def _queue_backup_metadata(self, original: Settings, updates: dict) -> None:
+        """Apply worker results on GTK, never overwrite a new backup destination."""
+        def apply() -> bool:
+            if getattr(self, "_restored_data_pending_restart", False):
+                return False
+            current = Settings.load()
+            valid = {
+                key: value for key, value in updates.items()
+                if (
+                    key.startswith("local_backup_")
+                    and current.local_backup_enabled == original.local_backup_enabled
+                    and current.local_backup_folder == original.local_backup_folder
+                    or key.startswith("google_drive_backup_")
+                    and current.google_drive_backup_folder_uri == original.google_drive_backup_folder_uri
+                )
+                and current.google_drive_backup_frequency == original.google_drive_backup_frequency
+            }
+            if valid:
+                self._update_persisted_backup_settings(**valid)
+            return False
+        if threading.get_ident() == self._gtk_thread_id:
+            apply()
+        else:
+            GLib.idle_add(apply)
+
     def _update_persisted_backup_settings(self, **values: object) -> Settings:
         pending = Settings.load()
         if getattr(self, "_restored_data_pending_restart", False):
@@ -7047,6 +7072,21 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         except Exception as exc:
             raise ValueError(f"JSON non valido in {path.name}: {exc}") from exc
 
+    def _build_live_backup_payload(self, backup_type: str) -> dict:
+        """Capture a consistent snapshot on the GTK thread before transfer."""
+        return {
+            "backup_format": "workbreak-guard-portable-json",
+            "schema_version": 1,
+            "application": {"id": APP_ID, "name": APP_NAME},
+            "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "backup_type": backup_type,
+            "data": {
+                "settings.json": asdict(Settings.load()),
+                "activity-log.json": self._activity_log_snapshot(),
+                "runtime-state.json": self._runtime_state_payload(),
+            },
+        }
+
     def _build_backup_payload(self, backup_type: str) -> dict:
         # Il backup gira in un worker: non serializzare qui il dizionario vivo,
         # perché json.dumps trattiene il GIL e può congelare GTK. I file vengono
@@ -7411,6 +7451,17 @@ except BaseException as exc:
                 self._show_backup_message(parent, "Backup già in corso", message)
             return False
 
+        try:
+            snapshot = self._build_live_backup_payload("manual" if manual else "automatic")
+        except Exception as exc:
+            self._release_backup_slot()
+            message = f"Impossibile preparare il backup: {exc}"
+            if notify:
+                self._show_backup_message(parent, "Ci sono stati problemi", message, error=True)
+            if on_complete is not None:
+                on_complete(False, message)
+            return False
+
         def worker() -> None:
             try:
                 success, message = self.backup_data(
@@ -7419,6 +7470,7 @@ except BaseException as exc:
                     notify=False,
                     targets=set(targets or ()),
                     _slot_reserved=True,
+                    _snapshot=snapshot,
                 )
             except Exception as exc:
                 self._release_backup_slot()
@@ -7454,6 +7506,7 @@ except BaseException as exc:
         notify: bool = False,
         targets: Optional[set[str]] = None,
         _slot_reserved: bool = False,
+        _snapshot: Optional[dict] = None,
     ) -> tuple[bool, str]:
         if not _slot_reserved and not self._reserve_backup_slot():
             message = "Un backup è già in corso."
@@ -7490,7 +7543,7 @@ except BaseException as exc:
         updates: dict[str, object] = {}
         schedule_key = "" if manual else self._current_backup_schedule_key()
         try:
-            payload = self._build_backup_payload(
+            payload = _snapshot if _snapshot is not None else self._build_live_backup_payload(
                 "manual" if manual else "automatic"
             )
             timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
@@ -7529,15 +7582,7 @@ except BaseException as exc:
                     folder = Gio.File.new_for_uri(
                         settings.google_drive_backup_folder_uri
                     )
-                    info = folder.query_info(
-                        "standard::type",
-                        Gio.FileQueryInfoFlags.NONE,
-                        None,
-                    )
-                    if info.get_file_type() != Gio.FileType.DIRECTORY:
-                        raise ValueError(
-                            "La destinazione Google Drive non è una cartella"
-                        )
+                    # All potentially blocking remote I/O runs in the bounded helper.
                     destination = folder.get_child(
                         GOOGLE_DRIVE_BACKUP_FILENAME
                     )
@@ -7562,7 +7607,7 @@ except BaseException as exc:
                     updates["google_drive_backup_last_error"] = message
 
             if updates:
-                self._update_persisted_backup_settings(**updates)
+                self._queue_backup_metadata(settings, updates)
 
             lines = []
             if successes:
@@ -7606,7 +7651,7 @@ except BaseException as exc:
             if "google" in requested:
                 failure_updates["google_drive_backup_last_error"] = message
             if failure_updates:
-                self._update_persisted_backup_settings(**failure_updates)
+                self._queue_backup_metadata(settings, failure_updates)
             if notify:
                 self._show_backup_message(
                     parent,
@@ -9403,6 +9448,9 @@ except BaseException as exc:
                     or self._system_sleeping or self._sleep_inhibitor_fd is not None
                     or self._ui_watchdog_stop.is_set()):
                 os.close(fd)
+                if (generation != self._sleep_inhibitor_generation
+                        and not self._system_sleeping and not self._ui_watchdog_stop.is_set()):
+                    self._acquire_sleep_inhibitor()
             else:
                 self._sleep_inhibitor_fd = fd
         except Exception as exc:
