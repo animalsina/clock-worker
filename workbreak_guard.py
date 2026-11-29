@@ -2103,17 +2103,7 @@ class DayChartView(Gtk.ScrolledWindow):
     def refresh(self) -> None:
         self._clear()
         day = self.day
-        stats = self.app.activity_log.get("days", {}).get(
-            day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "regular_break_eligible_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self.app._history_day_stats(day)
 
         work_seconds = max(0, int(stats.get("work_seconds", 0)))
         break_seconds = max(0, int(stats.get("break_seconds", 0)))
@@ -11661,7 +11651,7 @@ except BaseException as exc:
         total = 0
         cursor = start
         while cursor <= end:
-            stats = self.activity_log.get("days", {}).get(cursor.isoformat(), {})
+            stats = self._history_day_stats(cursor)
             if not self._is_special_workday(cursor, stats):
                 total += max(0, int(stats.get("work_seconds", 0)))
                 total += self.credited_break_for_day_seconds(cursor, stats)
@@ -11753,9 +11743,9 @@ except BaseException as exc:
         total_extra = self.total_extra_for_day_seconds(day)
         if total_extra <= 0:
             return []
-        if day.isoformat() in self.activity_log.get("days", {}):
-            self._normalize_extra_allocations_for_day(day)
-        rows = self._activity_totals_for(day, include_unclassified=True)
+        stats = self._history_day_stats(day)
+        self._normalize_extra_allocations_for_day(day, stats)
+        rows = self._activity_totals_for(day, include_unclassified=True, stats=stats)
         result = []
         for item in rows:
             attributed = max(0, int(item.get("extra_seconds", 0)))
@@ -11857,14 +11847,15 @@ except BaseException as exc:
         target = self._daily_target_seconds_for(day)
         return max(0, after_work - target) - max(0, before_work - target)
 
-    def _normalize_extra_allocations_for_day(self, day: dt.date) -> None:
+    def _normalize_extra_allocations_for_day(self, day: dt.date, stats: Optional[dict] = None) -> None:
         """Mantiene la somma EXTRA dei lavori uguale all'EXTRA reale del giorno.
 
         I secondi nuovi vengono attribuiti esattamente mentre sono registrati.
         Per lo storico precedente alla patch, o dopo modifiche manuali, l'eventuale
         differenza residua viene ricostruita partendo dai lavori più recenti.
         """
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        if stats is None:
+            stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
         if not isinstance(stats, dict):
             return
         totals = [item for item in stats.get("activity_totals", []) if isinstance(item, dict)]
@@ -12397,15 +12388,13 @@ except BaseException as exc:
 
     def month_overtime_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key, stats in self.activity_log.get("days", {}).items():
-            if not isinstance(stats, dict):
-                continue
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
-            except Exception:
+            except ValueError:
                 continue
             if day.year == year and day.month == month:
-                total += max(0, int(stats.get("overtime_seconds", 0)))
+                total += max(0, int(self._history_day_stats(day).get("overtime_seconds", 0)))
         return total
 
     @staticmethod
@@ -12417,7 +12406,7 @@ except BaseException as exc:
 
     def build_day_task_list(self, day: dt.date) -> str:
         """Restituisce soltanto i lavori del giorno, uno per riga e senza formattazione."""
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         rows = self._activity_totals_for(day, include_unclassified=False)
         names: list[str] = []
         seen: set[tuple[str, str]] = set()
@@ -12447,16 +12436,7 @@ except BaseException as exc:
 
     def build_day_plain_text(self, day: dt.date) -> str:
         """Genera un riepilogo testuale con le stesse regole del Markdown."""
-        stats = self.activity_log.get("days", {}).get(
-            day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self._history_day_stats(day)
         rows = self._activity_totals_for(day, include_unclassified=True)
         extra_rows = self.extra_activity_rows_for_day(day)
         lines = [
@@ -12874,8 +12854,10 @@ except BaseException as exc:
         values.sort(key=lambda item: (item[0], item[1].casefold()), reverse=True)
         return [name for _last_used, name in values]
 
-    def _activity_totals_for(self, day: dt.date, include_unclassified: bool = False) -> list[dict]:
-        stats = self._history_day_stats(day)
+    def _activity_totals_for(self, day: dt.date, include_unclassified: bool = False,
+                             stats: Optional[dict] = None) -> list[dict]:
+        if stats is None:
+            stats = self._history_day_stats(day)
         if not isinstance(stats, dict):
             return []
         rows = []
