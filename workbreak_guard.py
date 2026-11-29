@@ -429,10 +429,14 @@ def store_archived_day(stats: dict) -> str:
     encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()
     path = archived_day_path(digest)
-    if not path.exists():
-        write_private_json(path, stats)
-        sync_directory(path.parent)
-        sync_directory(CONFIG_DIR)
+    try:
+        if path.exists() and load_archived_day(digest) == stats:
+            return digest
+    except (OSError, ValueError):
+        pass
+    write_private_json(path, stats)
+    sync_directory(path.parent)
+    sync_directory(CONFIG_DIR)
     return digest
 
 
@@ -505,6 +509,9 @@ def materialize_activity_archive(log: dict) -> dict:
     if not isinstance(archived, dict):
         raise ValueError("Archivio storico non valido")
     index = dict(result.get("archived_day_index", {}))
+    for key, digest in index.items():
+        dt.date.fromisoformat(key)
+        load_archived_day(digest)
     for key, stats in archived.items():
         dt.date.fromisoformat(key)
         if not isinstance(stats, dict):
@@ -2561,7 +2568,7 @@ class ActivitySummaryWindow(Gtk.Window):
         self.refresh()
 
     def _reload_day_combo(self, force: bool = False) -> None:
-        stored_days = set(self.app.activity_log.get("days", {}).keys())
+        stored_days = self.app._history_day_keys()
         stored_days.add(dt.date.today().isoformat())
         stored_days.add(self.selected_day.isoformat())
         ordered_days = tuple(sorted(stored_days, reverse=True))
@@ -2820,16 +2827,7 @@ class ActivitySummaryWindow(Gtk.Window):
     def refresh(self, reload_days: bool = True) -> None:
         if reload_days:
             self._reload_day_combo()
-        stats = self.app.activity_log.get("days", {}).get(
-            self.selected_day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self.app._history_day_stats(self.selected_day)
         self.date_label.set_text(self.selected_day.strftime("%A %d/%m/%Y").capitalize())
         work = self.app._format_effective_minutes(stats.get("work_seconds", 0))
         pause = self.app._format_effective_minutes(stats.get("break_seconds", 0))
@@ -7971,7 +7969,7 @@ except BaseException as exc:
         payload = self._build_backup_payload("pre-restore-safety")
         # Restore is invoked on the GTK thread: preserve the latest in-memory
         # seconds, not only the last periodic checkpoint on disk.
-        payload["data"]["activity-log.json"] = portable_activity_log(clone_json_tree(self.activity_log))
+        payload["data"]["activity-log.json"] = clone_json_tree(self.activity_log)
         payload["data"]["runtime-state.json"] = self._runtime_state_payload()
         filename = (
             "workbreak-guard-before-restore-"
@@ -7979,7 +7977,17 @@ except BaseException as exc:
             + ".json"
         )
         path = RESTORE_SAFETY_DIR / filename
-        write_private_json(path, payload, compact=False)
+        fd, name = tempfile.mkstemp(prefix=".restore-safety-", dir=path.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                dump_portable_backup(payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+            sync_directory(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
         return path
 
     def _apply_restored_backup(self, payload: dict) -> Path:
@@ -11201,8 +11209,15 @@ except BaseException as exc:
 
     def _stats_for(self, day: dt.date) -> dict:
         days = self.activity_log.setdefault("days", {})
+        key = day.isoformat()
+        index = self.activity_log.get("archived_day_index", {})
+        if key not in days and key in index:
+            # Promote only the day being modified; a later save archives it again.
+            days[key] = load_archived_day(index[key])
+            index.pop(key)
+            self.activity_log.get("archived_balance_deltas", {}).pop(key, None)
         stats = days.setdefault(
-            day.isoformat(),
+            key,
             {
                 "work_seconds": 0,
                 "break_seconds": 0,
@@ -12095,7 +12110,7 @@ except BaseException as exc:
         return total
 
     def unclassified_time_seconds(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if not isinstance(stats, dict):
             return 0
         total_work = max(0, int(stats.get("work_seconds", 0)))
