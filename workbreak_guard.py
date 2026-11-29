@@ -5337,11 +5337,15 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
                 generation,
             )
 
-        threading.Thread(
-            target=worker,
-            daemon=True,
-            name="wbg-slack-detection",
-        ).start()
+        try:
+            threading.Thread(
+                target=worker,
+                daemon=True,
+                name="wbg-slack-detection",
+            ).start()
+        except RuntimeError as exc:
+            self._slack_detection_busy = False
+            self.slack_call_last_detection_detail = f"Rilevamento Slack non riuscito: {exc}"
         return True
 
     def _apply_slack_call_detection(
@@ -8218,6 +8222,8 @@ except BaseException as exc:
         custom = custom_day_off_label(day, self.settings.custom_days_off)
         if custom:
             return custom
+        if day.isoformat() in self.settings.custom_holidays:
+            return "Festività personalizzata"
         return None
 
     def special_workday_reason(self, day: dt.date) -> Optional[str]:
@@ -9037,6 +9043,7 @@ except BaseException as exc:
     def _clear_runtime_state(self) -> None:
         self.runtime_save_counter = 0
         with self._runtime_write_lock:
+            self._last_committed_runtime = None
             self._runtime_write_generation += 1
             self._runtime_write_pending = None
             try:
@@ -9055,6 +9062,9 @@ except BaseException as exc:
             with self._runtime_write_lock:
                 if generation == self._runtime_write_generation:
                     temp.replace(RUNTIME_STATE_FILE)
+                    self._last_committed_runtime = {
+                        key: value for key, value in payload.items() if key != "saved_at"
+                    }
         except Exception:
             pass
         finally:
@@ -9109,6 +9119,11 @@ except BaseException as exc:
             return
 
         with self._runtime_write_lock:
+            comparable = {key: value for key, value in payload.items() if key != "saved_at"}
+            if (not force and not self._runtime_write_busy
+                    and comparable == getattr(self, "_last_committed_runtime", None)
+                    and RUNTIME_STATE_FILE.exists()):
+                return
             self._runtime_write_generation += 1
             generation = self._runtime_write_generation
         # Anche le azioni esplicite vengono accodate: un disco lento, GVFS o una
@@ -9491,6 +9506,10 @@ except BaseException as exc:
         else:
             write_private_json(RUNTIME_STATE_FILE, payload)
         sync_directory(CONFIG_DIR)
+        self._last_committed_runtime = (
+            {key: value for key, value in payload.items() if key != "saved_at"}
+            if payload is not None else None
+        )
         self.stats_save_counter = self.runtime_save_counter = 0
 
     def _on_prepare_for_sleep(self, _connection, _sender, _path,
@@ -11303,7 +11322,10 @@ except BaseException as exc:
             except Exception:
                 continue
             if closure_day <= day:
-                total += max(0, int(settlement.get("closed_extra_seconds", 0)))
+                try:
+                    total += max(0, int(settlement.get("closed_extra_seconds", 0)))
+                except (ValueError, TypeError, OverflowError):
+                    continue
         return total
 
     def _archived_balance_through(self, day: dt.date, *, inclusive: bool) -> int:
@@ -11373,7 +11395,7 @@ except BaseException as exc:
             if period_key in settlements:
                 continue
             closure_day = self._extra_closure_date(year, month)
-            if closure_day > today:
+            if closure_day > today or closure_day < activation:
                 continue
             balance_before_closure = self.active_time_balance_seconds(
                 closure_day - dt.timedelta(days=1)
