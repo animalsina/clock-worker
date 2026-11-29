@@ -378,6 +378,18 @@ class Settings:
         write_private_json(CONFIG_FILE, asdict(self), compact=False)
 
 
+def clone_json_tree(value):
+    """Clone mutable JSON containers, reusing immutable scalar values."""
+    kind = type(value)
+    if kind is dict:
+        return {key: clone_json_tree(item) for key, item in value.items()}
+    if kind is list:
+        return [clone_json_tree(item) for item in value]
+    if kind in (str, int, float, bool, type(None)):
+        return value
+    return copy.deepcopy(value)
+
+
 def write_private_json(path: Path, payload: object, *, compact: bool = True) -> None:
     """Publish complete JSON with private permissions, preserving the old file on failure."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -10961,7 +10973,7 @@ except BaseException as exc:
     def _activity_log_snapshot(self) -> object:
         self._prune_activity_log_for_save()
         # Il worker deve ricevere una fotografia indipendente dal main loop.
-        return copy.deepcopy(self.activity_log)
+        return clone_json_tree(self.activity_log)
 
     def _start_activity_log_save_process(self) -> None:
         # os.fork() in un processo GTK già multithread può restare bloccato negli
