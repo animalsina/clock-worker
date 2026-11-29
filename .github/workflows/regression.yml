@@ -1,0 +1,50 @@
+name: Python regression checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 xvfb xauth weston
+      - name: Compile Python and check shell syntax
+        run: |
+          /usr/bin/python3 -m py_compile workbreak_guard.py tests/*.py
+          bash -n install.sh uninstall.sh
+      - name: Run regression suite in isolated home
+        run: |
+          export HOME="$(mktemp -d)"
+          xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Measure history and checkpoint performance
+        run: |
+          export HOME="$(mktemp -d)"
+          /usr/bin/python3 tests/benchmark_history.py
+      - name: GTK smoke on real headless Wayland compositor
+        shell: bash
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          export WAYLAND_DISPLAY=wbg-test
+          export GDK_BACKEND=wayland
+          export WBG_REQUIRE_WAYLAND=1
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 --log="$XDG_RUNTIME_DIR/weston.log" &
+          compositor=$!
+          trap 'kill "$compositor" 2>/dev/null || true; cat "$XDG_RUNTIME_DIR/weston.log"; rm -rf "$XDG_RUNTIME_DIR" "$HOME"' EXIT
+          for i in $(seq 1 50); do
+            if [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then break; fi
+            kill -0 "$compositor"
+            sleep 0.2
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          /usr/bin/python3 -m unittest discover -s tests -p 'test_gtk_smoke.py' -v
+          /usr/bin/python3 tests/profile_desktop.py
+          /usr/bin/python3 tests/integration_restart.py
+          /usr/bin/python3 tests/integration_install.py

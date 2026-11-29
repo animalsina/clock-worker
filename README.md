@@ -56,7 +56,7 @@ L’applicazione funziona tramite area di notifica AppIndicator, con una finestr
 - Da **Attività e tempi** puoi aggiungere manualmente nuove righe, modificare progetto, attività e durata, trasferire tutto o parte del tempo di un task verso un altro task della stessa giornata, oppure eliminare una voce. Il trasferimento non modifica il totale lavorato, il saldo o gli straordinari giornalieri.
 - Anche **Tempo precedente non classificato** è modificabile: lasciando vuota l’attività puoi correggerne soltanto la durata, compilando progetto e attività puoi classificarlo, oppure puoi eliminarlo e sottrarlo dal totale giornaliero.
 - **Mostra riepilogo** è disponibile direttamente dal menu dell’icona e dentro **Attività e tempi**. La finestra apre per primo **Grafico**, con avanzamento dell’obiettivo, indicatori di lavoro/pausa/saldo e barre ordinate per progetto e attività; segue **Solo testo**, con sezioni leggibili e durata sempre visibile per ogni task; infine **Markdown**, con titolo nel formato `02 dic 2026`, testo modificabile e copia negli appunti. Testo e Markdown hanno pulsanti di copia separati.
-- Conserva attività, progetti e straordinari per 24 mesi. I progetti già usati vengono proposti con ricerca rapida.
+- Conserva attività, progetti e straordinari: le giornate più vecchie vengono archiviate su disco. I progetti già usati vengono proposti con ricerca rapida.
 - Il comando **Resetta e comincia adesso**, spostato nella sezione **Azioni programma** delle impostazioni, annulla pausa, ultimatum o attese e riporta subito il timer al valore completo configurato.
 - Se chiudi e riapri il programma nello stesso giorno, riprende esattamente dal punto interrotto: tempo di lavoro, ultimatum, pausa normale o manuale, pausa senza scadenza, giornata sospesa, progetto e attività corrente.
 - Il tempo trascorso mentre il programma è chiuso non viene scalato. Se nel frattempo cambia fascia o giornata, viene applicato il normale reset di inizio mattina/pomeriggio.
@@ -179,7 +179,7 @@ Su Google Drive viene mantenuto esclusivamente questo file, sempre sovrascritto 
 workbreak-guard-backup.json
 ```
 
-Non viene sincronizzata alcuna cartella e non vengono creati backup remoti con timestamp. Il trasferimento remoto avviene tramite uno stream GIO compatibile con GVfs: il vecchio file viene rimosso e viene creato direttamente il nuovo JSON, senza usare copie o sostituzioni atomiche non supportate dal mount Google Drive. Lo storico locale continua invece a usare file autonomi con nome simile a:
+Non viene sincronizzata alcuna cartella e non vengono creati backup remoti con timestamp. Il trasferimento remoto avviene tramite uno stream GIO compatibile con GVfs: prima viene salvata una copia locale di recupero del precedente backup valido, poi il vecchio file remoto viene rimosso e viene creato il nuovo JSON. Il nuovo file viene riletto e verificato tramite SHA-256. La sostituzione remota non è atomica. Lo storico locale continua invece a usare file autonomi con nome simile a:
 
 ```text
 workbreak-guard-backup-2026-07-20_103000.json
@@ -421,7 +421,7 @@ Per ogni giornata mostra:
 
 Il trasferimento tra attività non modifica il totale lavorato, il saldo o gli straordinari.
 
-Lo storico viene conservato per 24 mesi.
+Le ultime 730 giornate registrate restano nello storico operativo; le giornate chiuse precedenti vengono archiviate singolarmente su disco in `~/.config/workbreak-guard/history-archive/`. I dettagli rimangono consultabili e modificabili dalla finestra Attività e tempi; viene caricata soltanto la giornata richiesta. Non vengono più troncati gli eventi a 500 per giornata. Le giornate non chiuse restano nello storico operativo per prudenza. I backup portabili includono i dati archiviati (non soltanto i riferimenti ai file). I dettagli eliminati dalle versioni precedenti non possono essere ricostruiti. Non eliminare manualmente la cartella di archivio: è parte dei dati dell'applicazione. Le copie immutabili non più referenziate sono conservate per recupero prudenziale. A programma chiuso, `workbreak-guard --archive-status` mostra lo spazio referenziato e non referenziato; `workbreak-guard --archive-cleanup` mostra in anteprima gli oggetti verificati, non referenziati da almeno 30 giorni. Solo `workbreak-guard --archive-cleanup --apply` li elimina. Non eseguire questa operazione se devi ancora recuperare vecchie revisioni; conserva un backup portabile verificato. La pulizia viene rifiutata con ripristino pendente o storico in quarantena. L'importazione dei backup carica le giornate archiviate una alla volta e prepara i file immutabili prima della conferma, senza sostituire i dati operativi. Un annullamento o un file non valido può lasciare oggetti non referenziati, soggetti alla stessa manutenzione prudenziale. Le versioni precedenti non comprendono il nuovo campo `archived_days`: non utilizzare una vecchia versione per ripristinare questi backup se si desidera conservare tutto lo storico.
 
 ---
 
@@ -866,3 +866,7 @@ I riferimenti dell’autore e la firma sono disponibili anche in:
 
 - [`AUTHORS.md`](AUTHORS.md)
 - [`NOTICE`](NOTICE)
+
+### Verifica e aggiornamento
+
+L'installer verifica Python/GTK e la sintassi del candidato prima di chiudere la versione in esecuzione. Se la chiusura ordinata non riesce, interrompe l'aggiornamento senza forzare la terminazione. La sostituzione del file Python avviene nello stesso filesystem mediante rename e con lock esclusivo. I test CI usano una HOME temporanea, Weston e nessun account Slack/Drive reale.

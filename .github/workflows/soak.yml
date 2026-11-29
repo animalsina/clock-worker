@@ -1,0 +1,39 @@
+name: One-hour desktop soak
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - audit/reliability-performance-2026-11-29
+    paths:
+      - .github/workflows/soak.yml
+permissions:
+  contents: read
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 weston
+      - name: One hour of active tracking with three years of history and repeated backups
+        shell: bash
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          export WAYLAND_DISPLAY=wbg-soak
+          export GDK_BACKEND=wayland
+          export WBG_SOAK=1
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 --log="$XDG_RUNTIME_DIR/weston.log" &
+          compositor=$!
+          trap 'kill "$compositor" 2>/dev/null || true; cat "$XDG_RUNTIME_DIR/weston.log"; rm -rf "$XDG_RUNTIME_DIR" "$HOME"' EXIT
+          for i in $(seq 1 50); do
+            if [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then break; fi
+            kill -0 "$compositor"
+            sleep 0.2
+          done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          /usr/bin/python3 -u tests/profile_desktop.py

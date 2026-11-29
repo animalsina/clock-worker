@@ -40,6 +40,9 @@ from __future__ import annotations
 
 import datetime as dt
 import atexit
+import copy
+import fcntl
+import hashlib
 import html
 import json
 import math
@@ -55,6 +58,7 @@ import threading
 import wave
 import time
 from dataclasses import dataclass, asdict, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -90,9 +94,11 @@ CONFIG_FILE = CONFIG_DIR / "settings.json"
 ACTIVITY_LOG_FILE = CONFIG_DIR / "activity-log.json"
 RUNTIME_STATE_FILE = CONFIG_DIR / "runtime-state.json"
 RESTORE_SAFETY_DIR = CONFIG_DIR / "restore-safety"
+RESTORE_JOURNAL_FILE = CONFIG_DIR / "restore-pending.json"
 DEFAULT_LOCAL_BACKUP_DIR = CONFIG_DIR / "backups"
 GOOGLE_DRIVE_BACKUP_FILENAME = "workbreak-guard-backup.json"
 PID_FILE = CONFIG_DIR / "app.pid"
+INSTANCE_LOCK_FILE = CONFIG_DIR / "instance.lock"
 UI_FREEZE_LOG_FILE = CONFIG_DIR / "ui-freeze.log"
 AUTOSTART_DIR = Path.home() / ".config" / "autostart"
 AUTOSTART_FILE = AUTOSTART_DIR / f"{APP_ID}.desktop"
@@ -180,12 +186,14 @@ class Settings:
             raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             base = cls()
             for key, value in raw.items():
-                if hasattr(base, key):
+                if key in cls.__dataclass_fields__:
                     setattr(base, key, value)
             base.sanitize()
             return base
         except Exception:
-            backup = CONFIG_FILE.with_suffix(".broken.json")
+            backup = CONFIG_FILE.with_name(
+                f"{CONFIG_FILE.name}.broken.{time.time_ns()}.json"
+            )
             try:
                 CONFIG_FILE.rename(backup)
             except Exception:
@@ -293,7 +301,15 @@ class Settings:
         self.slack_call_caller_notification_retention_seconds = clamp_int(
             self.slack_call_caller_notification_retention_seconds, 15, 600
         )
-        self.active_days = [int(x) for x in self.active_days if int(x) in range(7)] or [0, 1, 2, 3, 4]
+        days = set()
+        for value in self.active_days if isinstance(self.active_days, list) else []:
+            try:
+                day = int(value)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if 0 <= day <= 6:
+                days.add(day)
+        self.active_days = sorted(days) or [0, 1, 2, 3, 4]
         self.morning_start = normalize_time(self.morning_start, "09:00")
         self.morning_end = normalize_time(self.morning_end, "13:00")
         self.afternoon_start = normalize_time(self.afternoon_start, "14:00")
@@ -362,7 +378,386 @@ class Settings:
     def save(self) -> None:
         self.sanitize()
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
+        write_private_json(CONFIG_FILE, asdict(self), compact=False)
+
+
+def clone_json_tree(value):
+    """Clone mutable JSON containers, reusing immutable scalar values."""
+    kind = type(value)
+    if kind is dict:
+        return {key: clone_json_tree(item) for key, item in value.items()}
+    if kind is list:
+        return [clone_json_tree(item) for item in value]
+    if kind in (str, int, float, bool, type(None)):
+        return value
+    return copy.deepcopy(value)
+
+
+def write_private_json(path: Path, payload: object, *, compact: bool = True) -> None:
+    """Publish complete JSON with private permissions, preserving the old file on failure."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False,
+                      separators=(",", ":") if compact else None,
+                      indent=None if compact else 2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def sync_directory(path: Path) -> None:
+    """Persist directory entries for the local restore transaction."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def archived_day_path(digest: str) -> Path:
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Identificativo archivio non valido")
+    return CONFIG_DIR / "history-archive" / (digest + ".json")
+
+
+def store_archived_day(stats: dict) -> str:
+    encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    path = archived_day_path(digest)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Percorso archivio non valido")
+    try:
+        if path.exists() and load_archived_day(digest) == stats:
+            return digest
+    except (OSError, ValueError):
+        pass
+    write_private_json(path, stats)
+    sync_directory(path.parent)
+    sync_directory(CONFIG_DIR)
+    return digest
+
+
+def load_archived_day(digest: str) -> dict:
+    path = archived_day_path(digest)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Percorso archivio non valido")
+    stats = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(stats, dict):
+        raise ValueError("Giornata archiviata non valida")
+    encoded = json.dumps(stats, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != digest:
+        raise ValueError("Integrità archivio non valida")
+    return stats
+
+
+def dump_portable_backup(payload: dict, handle) -> None:
+    """Stream archived days individually; do not hydrate the entire archive."""
+    data = payload["data"]
+    log = data["activity-log.json"]
+    index = log.get("archived_day_index", {})
+    if not index:
+        # Never expose internal references, even when empty.
+        portable_log = {key: value for key, value in log.items() if key != "archived_day_index"}
+        portable = {**payload, "data": {**data, "activity-log.json": portable_log}}
+        json.dump(portable, handle, ensure_ascii=False, separators=(",", ":"))
+        return
+    def dump(value):
+        json.dump(value, handle, ensure_ascii=False, separators=(",", ":"))
+    header = {key: value for key, value in payload.items() if key != "data"}
+    handle.write("{")
+    for key, value in header.items():
+        dump(key)
+        handle.write(":")
+        dump(value)
+        handle.write(",")
+    handle.write('"data":{')
+    for key, value in data.items():
+        if key == "activity-log.json":
+            continue
+        dump(key)
+        handle.write(":")
+        dump(value)
+        handle.write(",")
+    handle.write('"activity-log.json":{')
+    for key, value in log.items():
+        if key in ("archived_day_index", "archived_days"):
+            continue
+        dump(key)
+        handle.write(":")
+        dump(value)
+        handle.write(",")
+    handle.write('"archived_days":{')
+    for i, (key, digest) in enumerate(index.items()):
+        if i:
+            handle.write(",")
+        dump(key)
+        handle.write(":")
+        dump(load_archived_day(digest))
+    handle.write("}}}}")
+
+
+class StagedBackup(dict):
+    """Internal result of the streaming reader; never accepted from JSON directly."""
+
+
+def validate_backup_day(key, stats) -> None:
+    dt.date.fromisoformat(key)
+    if not isinstance(stats, dict):
+        raise ValueError("Giornata del backup non valida")
+    for field in ("work_seconds", "break_seconds", "credited_break_seconds", "overtime_seconds"):
+        if int(stats.get(field, 0)) < 0:
+            raise ValueError("Durata negativa nel backup")
+    totals = stats.get("activity_totals", [])
+    if not isinstance(totals, list):
+        raise ValueError("Attività del backup non valide")
+    for item in totals:
+        if not isinstance(item, dict) or int(item.get("work_seconds", 0)) < 0:
+            raise ValueError("Durata attività non valida")
+
+
+class BackupJSONReader:
+    """Incremental JSON object reader, keeping only one archived day in RAM."""
+    def __init__(self, handle, chunk_size=65536):
+        self.handle = handle
+        self.chunk_size = chunk_size
+        self.buffer = ""
+        self.pos = 0
+        self.eof = False
+        self.decoder = json.JSONDecoder(object_pairs_hook=self.unique_object)
+
+    @staticmethod
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Chiave JSON duplicata")
+            result[key] = value
+        return result
+
+    def refill(self):
+        self.buffer = self.buffer[self.pos:]
+        self.pos = 0
+        chunk = self.handle.read(self.chunk_size)
+        self.eof = not chunk
+        self.buffer += chunk
+        if len(self.buffer) > 128 * 1024 * 1024:
+            raise ValueError("Singolo elemento JSON troppo grande")
+
+    def peek(self):
+        while True:
+            while self.pos < len(self.buffer) and self.buffer[self.pos] in " \t\r\n":
+                self.pos += 1
+            if self.pos < len(self.buffer):
+                return self.buffer[self.pos]
+            if self.eof:
+                return ""
+            self.refill()
+
+    def take(self, token):
+        if self.peek() != token:
+            raise ValueError(f"JSON non valido: atteso {token}")
+        self.pos += 1
+
+    def value(self):
+        self.peek()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.pos)
+                if end < len(self.buffer) and self.buffer[end] in " \t\r\n,}]:":
+                    self.pos = end
+                    return value
+                if end == len(self.buffer) and self.eof:
+                    self.pos = end
+                    return value
+            except json.JSONDecodeError:
+                pass
+            if self.eof:
+                raise ValueError("Valore JSON non valido")
+            self.refill()
+
+    def object(self, path=()):
+        self.take("{")
+        result = {}
+        seen = set()
+        if self.peek() == "}":
+            self.take("}")
+            return result
+        while True:
+            if self.peek() != '"':
+                raise ValueError("Chiave JSON non valida")
+            key = self.value()
+            if key in seen:
+                raise ValueError("Chiave JSON duplicata")
+            seen.add(key)
+            self.take(":")
+            child = path + (key,)
+            if child in (("data",), ("data", "activity-log.json"),
+                         ("data", "activity-log.json", "days")) and self.peek() == "{":
+                result[key] = self.object(child)
+            elif child == ("data", "activity-log.json", "archived_days"):
+                index = self.object(child)
+                if "archived_day_index" in result:
+                    raise ValueError("Riferimenti archivio duplicati")
+                result["archived_day_index"] = index
+            elif path in (("data", "activity-log.json", "archived_days"),
+                          ("data", "activity-log.json", "days")):
+                stats = self.value()
+                validate_backup_day(key, stats)
+                result[key] = store_archived_day(stats) if path[-1] == "archived_days" else stats
+            else:
+                if child == ("data", "activity-log.json", "archived_day_index"):
+                    # Earlier backups could include an empty index. No external
+                    # reference may ever enter the staged restore.
+                    if self.value() != {} or "archived_day_index" in result:
+                        raise ValueError("Riferimenti archivio locali non ammessi nel backup")
+                else:
+                    result[key] = self.value()
+            token = self.peek()
+            if token == "}":
+                self.take("}")
+                return result
+            self.take(",")
+
+
+def archive_space_status(*, cleanup: bool = False, min_age_days: int = 30) -> dict:
+    """Offline-only maintenance. Never remove referenced objects or pending restores."""
+    if RESTORE_JOURNAL_FILE.exists():
+        raise RuntimeError("Ripristino pendente: riavvia prima della manutenzione")
+    log = json.loads(ACTIVITY_LOG_FILE.read_text(encoding="utf-8"))
+    if not isinstance(log, dict) or not isinstance(log.get("days"), dict):
+        raise ValueError("Storico operativo non valido")
+    index = log.get("archived_day_index", {})
+    if not isinstance(index, dict):
+        raise ValueError("Indice archivio non valido")
+    folder = CONFIG_DIR / "history-archive"
+    if folder.is_symlink():
+        raise ValueError("Directory archivio non valida")
+    referenced = set()
+    for key, digest in index.items():
+        dt.date.fromisoformat(key)
+        load_archived_day(digest)
+        referenced.add(digest)
+    # A quarantined log could contain the only reference to recoverable history.
+    # Refuse destructive maintenance until those files have been reconciled.
+    quarantined = list(ACTIVITY_LOG_FILE.parent.glob(f"{ACTIVITY_LOG_FILE.name}.broken.*.json"))
+    if cleanup and quarantined:
+        raise RuntimeError("Storici in quarantena presenti: riconciliarli prima della pulizia")
+    cutoff = time.time() - max(30, min_age_days) * 86400
+    report = {"referenced": len(referenced), "referenced_bytes": 0,
+              "quarantined_logs": len(quarantined),
+              "unreferenced": 0, "unreferenced_bytes": 0,
+              "eligible": 0, "eligible_bytes": 0, "removed": 0}
+    candidates = []
+    for path in folder.glob("*.json"):
+        if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+            continue
+        info = path.stat()
+        if path.stem in referenced:
+            report["referenced_bytes"] += info.st_size
+            continue
+        report["unreferenced"] += 1
+        report["unreferenced_bytes"] += info.st_size
+        if info.st_mtime <= cutoff:
+            # Only remove verified archive objects, never arbitrary JSON files.
+            load_archived_day(path.stem)
+            report["eligible"] += 1
+            report["eligible_bytes"] += info.st_size
+            candidates.append(path)
+    # Validate the complete candidate set before making any destructive change.
+    if cleanup:
+        for path in candidates:
+            path.unlink()
+            report["removed"] += 1
+        if report["removed"]:
+            sync_directory(folder)
+    return report
+
+
+def read_portable_backup(path: Path) -> StagedBackup:
+    """Stage immutable archive objects without changing the live log or journal."""
+    with path.open("r", encoding="utf-8") as handle:
+        reader = BackupJSONReader(handle)
+        payload = StagedBackup(reader.object())
+        if reader.peek():
+            raise ValueError("Dati dopo il documento JSON")
+    return WorkBreakApp._validate_backup_payload(payload)
+
+
+def materialize_activity_archive(log: dict) -> dict:
+    """Convert portable archive contents to immutable local files before publishing."""
+    result = dict(log)
+    archived = result.pop("archived_days", {})
+    if not isinstance(archived, dict):
+        raise ValueError("Archivio storico non valido")
+    index = dict(result.get("archived_day_index", {}))
+    if set(result.get("days", {})) & (set(index) | set(archived)):
+        raise ValueError("Giornate duplicate nello storico e nell'archivio")
+    for key, digest in index.items():
+        dt.date.fromisoformat(key)
+        load_archived_day(digest)
+    for key, stats in archived.items():
+        dt.date.fromisoformat(key)
+        if not isinstance(stats, dict):
+            raise ValueError("Giornata archiviata non valida")
+        index[key] = store_archived_day(stats)
+    if index:
+        result["archived_day_index"] = index
+    return result
+
+
+def apply_restore_journal(data: dict, *, clear: bool = True) -> None:
+    """Replay a prepared restore; leave the journal on any failure."""
+    if (not isinstance(data, dict)
+            or set(data) != {"settings.json", "activity-log.json", "runtime-state.json"}
+            or not isinstance(data["settings.json"], dict)
+            or not isinstance(data["activity-log.json"], dict)
+            or not isinstance(data["activity-log.json"].get("days"), dict)
+            or (data["runtime-state.json"] is not None
+                and not isinstance(data["runtime-state.json"], dict))):
+        raise ValueError("Journal di ripristino non valido")
+    activity = materialize_activity_archive(data["activity-log.json"])
+    write_private_json(CONFIG_FILE, data["settings.json"], compact=False)
+    write_private_json(ACTIVITY_LOG_FILE, activity)
+    if data["runtime-state.json"] is None:
+        RUNTIME_STATE_FILE.unlink(missing_ok=True)
+    else:
+        write_private_json(RUNTIME_STATE_FILE, data["runtime-state.json"])
+    sync_directory(RESTORE_JOURNAL_FILE.parent)
+    if clear:
+        RESTORE_JOURNAL_FILE.unlink()
+        sync_directory(RESTORE_JOURNAL_FILE.parent)
+
+
+def recover_pending_restore() -> bool:
+    if not RESTORE_JOURNAL_FILE.exists():
+        return False
+    data = json.loads(RESTORE_JOURNAL_FILE.read_text(encoding="utf-8"))
+    apply_restore_journal(data)
+    return True
+
+
+def elapsed_tick_budget(previous_mono: float, previous_wall: float,
+                        current_mono: float, current_wall: float,
+                        remainder: float = 0.0) -> tuple[int, float]:
+    """Count short scheduling delays, never replay suspension or clock jumps.
+
+    Long gaps are intentionally discarded: there is no evidence of work during
+    sleep, a frozen UI or a large clock correction.
+    """
+    elapsed = current_mono - previous_mono
+    wall_elapsed = current_wall - previous_wall
+    if (not 0 <= elapsed <= 5.0
+            or abs(wall_elapsed - elapsed) > 2.0
+            or wall_elapsed < 0):
+        return 0, 0.0
+    total = max(0.0, remainder) + elapsed
+    whole = int(total)
+    return whole, total - whole
 
 
 def clamp_int(value: int, low: int, high: int) -> int:
@@ -388,6 +783,7 @@ def parse_hhmm(value: str) -> dt.time:
     return dt.time(int(h), int(m))
 
 
+@lru_cache(maxsize=32)
 def easter_date(year: int) -> dt.date:
     """Algoritmo Meeus/Jones/Butcher per Pasqua gregoriana."""
     a = year % 19
@@ -1895,17 +2291,7 @@ class DayChartView(Gtk.ScrolledWindow):
     def refresh(self) -> None:
         self._clear()
         day = self.day
-        stats = self.app.activity_log.get("days", {}).get(
-            day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "regular_break_eligible_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self.app._history_day_stats(day)
 
         work_seconds = max(0, int(stats.get("work_seconds", 0)))
         break_seconds = max(0, int(stats.get("break_seconds", 0)))
@@ -2360,7 +2746,7 @@ class ActivitySummaryWindow(Gtk.Window):
         self.refresh()
 
     def _reload_day_combo(self, force: bool = False) -> None:
-        stored_days = set(self.app.activity_log.get("days", {}).keys())
+        stored_days = self.app._history_day_keys()
         stored_days.add(dt.date.today().isoformat())
         stored_days.add(self.selected_day.isoformat())
         ordered_days = tuple(sorted(stored_days, reverse=True))
@@ -2619,16 +3005,7 @@ class ActivitySummaryWindow(Gtk.Window):
     def refresh(self, reload_days: bool = True) -> None:
         if reload_days:
             self._reload_day_combo()
-        stats = self.app.activity_log.get("days", {}).get(
-            self.selected_day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self.app._history_day_stats(self.selected_day)
         self.date_label.set_text(self.selected_day.strftime("%A %d/%m/%Y").capitalize())
         work = self.app._format_effective_minutes(stats.get("work_seconds", 0))
         pause = self.app._format_effective_minutes(stats.get("break_seconds", 0))
@@ -3991,6 +4368,8 @@ class SettingsWindow(Gtk.Window):
         return row + 1
 
     def _save(self, *_args) -> None:
+        if getattr(self.app, "_restored_data_pending_restart", False):
+            return
         # Costruisce una copia destinata al file di configurazione senza
         # modificare la configurazione strutturale usata dal timer corrente.
         current = self.app.settings
@@ -4384,6 +4763,16 @@ class WorkBreakApp:
             GLib.idle_add(self._restore_pending_runtime_window)
         else:
             self._sync_session(now, force=True)
+        self._tick_last_mono = time.monotonic()
+        self._tick_last_wall = time.time()
+        self._tick_remainder = 0.0
+        self._system_sleeping = False
+        self._sleep_bus = None
+        self._sleep_subscription = 0
+        self._sleep_inhibitor_fd = None
+        self._sleep_inhibitor_generation = 0
+        self._sleep_inhibitor_pending = False
+        Gio.bus_get(Gio.BusType.SYSTEM, None, self._connect_sleep_monitor, None)
         GLib.timeout_add_seconds(1, self.tick)
         GLib.timeout_add_seconds(1, self._schedule_slack_call_detection)
         GLib.timeout_add(250, self._ui_heartbeat)
@@ -4396,12 +4785,12 @@ class WorkBreakApp:
         self._ensure_slack_notification_monitor()
         GLib.idle_add(self._show_pending_summary_if_needed)
         GLib.idle_add(self.show_pending_call_reports)
-        signal.signal(signal.SIGINT, lambda *_: self.quit())
-        signal.signal(signal.SIGTERM, lambda *_: self.quit())
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, self._handle_termination_signal)
         if hasattr(signal, "SIGUSR1"):
             signal.signal(signal.SIGUSR1, self._handle_change_activity_signal)
         self._write_pid_file()
-        atexit.register(self._save_runtime_state, True)
+        atexit.register(self._save_runtime_state_sync_for_exit)
         atexit.register(self._remove_pid_file)
 
     def _write_pid_file(self) -> None:
@@ -4417,6 +4806,10 @@ class WorkBreakApp:
                 PID_FILE.unlink()
         except Exception:
             pass
+
+    def _handle_termination_signal(self) -> bool:
+        self.quit()
+        return False
 
     def _handle_change_activity_signal(self, *_args) -> None:
         # I signal Python possono arrivare fuori dal ciclo GTK: rimandiamo l'apertura
@@ -5036,6 +5429,7 @@ class WorkBreakApp:
         return self.slack_call_pending_caller_name
 
     def _slack_settings_changed(self) -> None:
+        self._slack_detection_generation = getattr(self, "_slack_detection_generation", 0) + 1
         self._slack_next_detection_monotonic = 0.0
         self._ensure_slack_notification_monitor()
         if not self.settings.slack_call_detect_caller_name:
@@ -5092,7 +5486,9 @@ if pactl:
         )
         if result.returncode == 0 and result.stdout.strip():
             payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
-            for item in payload if isinstance(payload, list) else []:
+            if not isinstance(payload, list):
+                raise ValueError("Formato audio non valido")
+            for item in payload:
                 if not isinstance(item, dict):
                     continue
                 props = item.get("properties", {})
@@ -5128,7 +5524,9 @@ if pw_dump:
         )
         if result.returncode == 0 and result.stdout.strip():
             payload = json.loads(result.stdout.decode("utf-8", errors="replace"))
-            for item in payload if isinstance(payload, list) else []:
+            if not isinstance(payload, list):
+                raise ValueError("Formato audio non valido")
+            for item in payload:
                 if not isinstance(item, dict):
                     continue
                 info = item.get("info", {})
@@ -5175,16 +5573,19 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             )
             output = (result.stdout or "").strip().splitlines()
             line = output[-1] if output else ""
-            if "\t" in line:
+            if result.returncode == 0 and "\t" in line:
                 state, detail = line.split("\t", 1)
-                return state == "1", detail.strip()
+                if state in {"0", "1"}:
+                    return state == "1", detail.strip()
             detail = (result.stderr or line or "output non leggibile").strip()
             return False, f"Rilevamento non riuscito: {detail}"
         except Exception as exc:
             return False, f"Rilevamento non riuscito: {exc}"
 
     def _schedule_slack_call_detection(self) -> bool:
-        if not self.settings.slack_call_tracking_enabled:
+        if (getattr(self, "_system_sleeping", False)
+                or getattr(self, "_restored_data_pending_restart", False)
+                or not self.settings.slack_call_tracking_enabled):
             return True
         self._ensure_slack_notification_monitor()
         now_mono = time.monotonic()
@@ -5201,6 +5602,7 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             )
         )
         self._slack_detection_busy = True
+        generation = getattr(self, "_slack_detection_generation", 0)
 
         def worker() -> None:
             try:
@@ -5212,21 +5614,37 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
                 self._apply_slack_call_detection,
                 detected,
                 detail,
+                generation,
             )
 
-        threading.Thread(
-            target=worker,
-            daemon=True,
-            name="wbg-slack-detection",
-        ).start()
+        try:
+            threading.Thread(
+                target=worker,
+                daemon=True,
+                name="wbg-slack-detection",
+            ).start()
+        except RuntimeError as exc:
+            self._slack_detection_busy = False
+            self.slack_call_last_detection_detail = f"Rilevamento Slack non riuscito: {exc}"
         return True
 
     def _apply_slack_call_detection(
-        self, detected: bool, detail: str
+        self, detected: bool, detail: str, generation: Optional[int] = None
     ) -> bool:
         self._slack_detection_busy = False
+        if getattr(self, "_restored_data_pending_restart", False) or getattr(self, "_system_sleeping", False):
+            return False
+        if generation is not None and generation != getattr(self, "_slack_detection_generation", 0):
+            return False
         self.slack_call_last_detection_detail = detail
         if not self.settings.slack_call_tracking_enabled:
+            return False
+        # Un errore del backend audio non dimostra la fine della chiamata.
+        if not detected and detail.startswith(("Rilevamento non riuscito:", "Rilevamento Slack non riuscito:")):
+            # Keep accounting frozen after confirmed absence; an error must
+            # neither close the call nor resume recording unconfirmed work.
+            if getattr(self, "slack_call_end_missing_since", None) is not None:
+                self.slack_call_end_missing_since = time.monotonic()
             return False
 
         was_present = self.slack_call_stream_present
@@ -6350,8 +6768,35 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             return
         self.settings_window = SettingsWindow(self)
 
+    def _queue_backup_metadata(self, original: Settings, updates: dict) -> None:
+        """Apply worker results on GTK, never overwrite a new backup destination."""
+        def apply() -> bool:
+            if getattr(self, "_restored_data_pending_restart", False):
+                return False
+            current = Settings.load()
+            valid = {
+                key: value for key, value in updates.items()
+                if (
+                    key.startswith("local_backup_")
+                    and current.local_backup_enabled == original.local_backup_enabled
+                    and current.local_backup_folder == original.local_backup_folder
+                    or key.startswith("google_drive_backup_")
+                    and current.google_drive_backup_folder_uri == original.google_drive_backup_folder_uri
+                )
+                and current.google_drive_backup_frequency == original.google_drive_backup_frequency
+            }
+            if valid:
+                self._update_persisted_backup_settings(**valid)
+            return False
+        if threading.get_ident() == self._gtk_thread_id:
+            apply()
+        else:
+            GLib.idle_add(apply)
+
     def _update_persisted_backup_settings(self, **values: object) -> Settings:
         pending = Settings.load()
+        if getattr(self, "_restored_data_pending_restart", False):
+            return pending
         for key, value in values.items():
             if hasattr(pending, key):
                 setattr(pending, key, value)
@@ -6927,6 +7372,21 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         except Exception as exc:
             raise ValueError(f"JSON non valido in {path.name}: {exc}") from exc
 
+    def _build_live_backup_payload(self, backup_type: str) -> dict:
+        """Capture a consistent snapshot on the GTK thread before transfer."""
+        return {
+            "backup_format": "workbreak-guard-portable-json",
+            "schema_version": 1,
+            "application": {"id": APP_ID, "name": APP_NAME},
+            "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "backup_type": backup_type,
+            "data": {
+                "settings.json": asdict(Settings.load()),
+                "activity-log.json": self._activity_log_snapshot(),
+                "runtime-state.json": self._runtime_state_payload(),
+            },
+        }
+
     def _build_backup_payload(self, backup_type: str) -> dict:
         # Il backup gira in un worker: non serializzare qui il dizionario vivo,
         # perché json.dumps trattiene il GIL e può congelare GTK. I file vengono
@@ -6954,7 +7414,8 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         }
 
     def _build_google_drive_backup_payload(self, backup_type: str) -> dict:
-        return self._build_backup_payload(backup_type)
+        # Legacy internal helper; use live snapshot, not stale disk state.
+        return self._build_live_backup_payload(backup_type)
 
     @staticmethod
     def _is_gio_error(exc: Exception, code: Gio.IOErrorEnum) -> bool:
@@ -6991,6 +7452,10 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
         helper = r"""
 import os
 import sys
+import hashlib
+import json
+import tempfile
+from pathlib import Path
 
 import gi
 from gi.repository import Gio, GLib
@@ -7003,6 +7468,14 @@ def fail(message):
 
 def write_remote(local_path, remote_uri):
     destination = Gio.File.new_for_uri(remote_uri)
+    preserve_remote(remote_uri)
+    # For native files GIO supports atomic replacement. The Google Drive
+    # backend may not, so retain its documented delete/create fallback.
+    if destination.is_native():
+        stream = destination.replace(None, False, Gio.FileCreateFlags.PRIVATE, None)
+        upload_stream(local_path, stream)
+        verify_remote(local_path, remote_uri)
+        return
     try:
         destination.delete(None)
     except Exception as exc:
@@ -7015,7 +7488,13 @@ def write_remote(local_path, remote_uri):
         if not missing:
             raise
 
+    # Remote permissions are defined by the mounted account/backend.
     stream = destination.create(Gio.FileCreateFlags.NONE, None)
+    upload_stream(local_path, stream)
+    verify_remote(local_path, remote_uri)
+
+
+def upload_stream(local_path, stream):
     closed = False
     try:
         with open(local_path, "rb") as handle:
@@ -7040,6 +7519,25 @@ def write_remote(local_path, remote_uri):
                 pass
 
 
+def verify_remote(local_path, remote_uri):
+    expected = hashlib.sha256()
+    with open(local_path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            expected.update(block)
+    actual = hashlib.sha256()
+    stream = Gio.File.new_for_uri(remote_uri).read(None)
+    try:
+        while True:
+            block = bytes(stream.read_bytes(1024 * 1024, None).get_data())
+            if not block:
+                break
+            actual.update(block)
+    finally:
+        stream.close(None)
+    if actual.digest() != expected.digest():
+        raise OSError("Verifica SHA-256 del backup remoto fallita")
+
+
 def read_remote(remote_uri, local_path):
     source = Gio.File.new_for_uri(remote_uri)
     stream = source.read(None)
@@ -7058,6 +7556,42 @@ def read_remote(remote_uri, local_path):
             stream.close(None)
         except Exception:
             pass
+
+
+def preserve_remote(remote_uri):
+    # GVfs Google Drive may not implement atomic replacement. Preserve the
+    # previous valid remote file locally BEFORE any destructive operation.
+    folder = Path.home() / ".config" / "workbreak-guard" / "remote-recovery"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(remote_uri.encode("utf-8")).hexdigest()
+    fd, name = tempfile.mkstemp(prefix=".remote-", suffix=".tmp", dir=folder)
+    os.close(fd)
+    try:
+        try:
+            read_remote(remote_uri, name)
+        except GLib.Error as exc:
+            if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND):
+                return
+            raise
+        # Do not replace a known-good recovery copy with an interrupted upload.
+        try:
+            with open(name, encoding="utf-8") as handle:
+                previous = json.load(handle)
+            valid = isinstance(previous, dict) and (
+                previous.get("backup_format") == "workbreak-guard-portable-json"
+            ) and isinstance(previous.get("data"), dict)
+        except (ValueError, UnicodeError):
+            valid = False
+        if valid:
+            os.replace(name, folder / (key + ".json"))
+            directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 try:
@@ -7109,7 +7643,10 @@ except BaseException as exc:
         cls, source: Gio.File, destination_path: Path
     ) -> None:
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        temp = destination_path.with_name(destination_path.name + ".tmp")
+        fd, name = tempfile.mkstemp(prefix=f".{destination_path.name}.",
+                                    dir=destination_path.parent)
+        os.close(fd)
+        temp = Path(name)
         try:
             cls._run_gio_transfer_helper(
                 "read",
@@ -7124,10 +7661,10 @@ except BaseException as exc:
                 pass
 
     def _current_backup_schedule_key(
-        self, now: Optional[dt.datetime] = None
+        self, now: Optional[dt.datetime] = None, settings: Optional[Settings] = None
     ) -> str:
         current = now or dt.datetime.now()
-        frequency = Settings.load().google_drive_backup_frequency
+        frequency = (settings if settings is not None else Settings.load()).google_drive_backup_frequency
         if frequency == "daily":
             return f"daily:{current.date().isoformat()}"
         if frequency == "monthly":
@@ -7137,9 +7674,16 @@ except BaseException as exc:
     @staticmethod
     def _write_local_backup_file(source: Path, destination: Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temp = destination.with_name(destination.name + ".tmp")
-        shutil.copy2(source, temp)
-        temp.replace(destination)
+        fd, name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+                shutil.copyfileobj(input_file, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp, destination)
+        finally:
+            temp.unlink(missing_ok=True)
 
     @staticmethod
     def _friendly_local_backup_error(exc: Exception) -> str:
@@ -7184,7 +7728,7 @@ except BaseException as exc:
 
     def _reserve_backup_slot(self) -> bool:
         with self._backup_state_lock:
-            if self._backup_busy:
+            if self._backup_busy or getattr(self, "_restored_data_pending_restart", False):
                 return False
             self._backup_busy = True
             return True
@@ -7248,6 +7792,17 @@ except BaseException as exc:
                 self._show_backup_message(parent, "Backup già in corso", message)
             return False
 
+        try:
+            snapshot = self._build_live_backup_payload("manual" if manual else "automatic")
+        except Exception as exc:
+            self._release_backup_slot()
+            message = f"Impossibile preparare il backup: {exc}"
+            if notify:
+                self._show_backup_message(parent, "Ci sono stati problemi", message, error=True)
+            if on_complete is not None:
+                on_complete(False, message)
+            return False
+
         def worker() -> None:
             try:
                 success, message = self.backup_data(
@@ -7256,6 +7811,7 @@ except BaseException as exc:
                     notify=False,
                     targets=set(targets or ()),
                     _slot_reserved=True,
+                    _snapshot=snapshot,
                 )
             except Exception as exc:
                 self._release_backup_slot()
@@ -7291,6 +7847,7 @@ except BaseException as exc:
         notify: bool = False,
         targets: Optional[set[str]] = None,
         _slot_reserved: bool = False,
+        _snapshot: Optional[dict] = None,
     ) -> tuple[bool, str]:
         if not _slot_reserved and not self._reserve_backup_slot():
             message = "Un backup è già in corso."
@@ -7298,7 +7855,8 @@ except BaseException as exc:
                 self._show_backup_message(parent, "Backup già in corso", message)
             return False, message
 
-        settings = Settings.load()
+        settings = (Settings(**_snapshot["data"]["settings.json"])
+                    if _snapshot is not None else Settings.load())
         requested = set(targets or ())
         if not requested:
             if settings.local_backup_enabled:
@@ -7325,23 +7883,25 @@ except BaseException as exc:
         successes: list[str] = []
         errors: list[str] = []
         updates: dict[str, object] = {}
-        schedule_key = "" if manual else self._current_backup_schedule_key()
         try:
-            payload = self._build_backup_payload(
+            payload = _snapshot if _snapshot is not None else self._build_live_backup_payload(
                 "manual" if manual else "automatic"
             )
-            timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            schedule_key = "" if manual else self._current_backup_schedule_key(
+                dt.datetime.fromisoformat(payload["created_at"]), settings
+            )
+            timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             filename = f"workbreak-guard-backup-{timestamp}.json"
             with tempfile.NamedTemporaryFile(
                 prefix="workbreak-guard-backup-",
                 suffix=".json",
                 delete=False,
+                mode="w", encoding="utf-8",
             ) as handle:
                 temp_path = Path(handle.name)
-            temp_path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+                # Compact portable JSON keeps the same schema and reduces disk,
+                # network traffic and peak memory from building a large string.
+                dump_portable_backup(payload, handle)
             now_text = dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
             if "local" in requested:
@@ -7366,15 +7926,7 @@ except BaseException as exc:
                     folder = Gio.File.new_for_uri(
                         settings.google_drive_backup_folder_uri
                     )
-                    info = folder.query_info(
-                        "standard::type",
-                        Gio.FileQueryInfoFlags.NONE,
-                        None,
-                    )
-                    if info.get_file_type() != Gio.FileType.DIRECTORY:
-                        raise ValueError(
-                            "La destinazione Google Drive non è una cartella"
-                        )
+                    # All potentially blocking remote I/O runs in the bounded helper.
                     destination = folder.get_child(
                         GOOGLE_DRIVE_BACKUP_FILENAME
                     )
@@ -7399,7 +7951,7 @@ except BaseException as exc:
                     updates["google_drive_backup_last_error"] = message
 
             if updates:
-                self._update_persisted_backup_settings(**updates)
+                self._queue_backup_metadata(settings, updates)
 
             lines = []
             if successes:
@@ -7443,7 +7995,7 @@ except BaseException as exc:
             if "google" in requested:
                 failure_updates["google_drive_backup_last_error"] = message
             if failure_updates:
-                self._update_persisted_backup_settings(**failure_updates)
+                self._queue_backup_metadata(settings, failure_updates)
             if notify:
                 self._show_backup_message(
                     parent,
@@ -7501,6 +8053,7 @@ except BaseException as exc:
         targets: set[str] = set()
         local_attempt = f"local:{key}"
         google_attempt = f"google:{key}"
+        self._backup_attempted_targets.intersection_update({local_attempt, google_attempt})
         if (
             settings.local_backup_enabled
             and settings.local_backup_last_auto_key != key
@@ -7516,10 +8069,21 @@ except BaseException as exc:
             targets.add("google")
             self._backup_attempted_targets.add(google_attempt)
         if targets:
+            def completed(success: bool, _message: str) -> None:
+                if not success:
+                    # Le destinazioni già riuscite vengono escluse dal loro auto_key.
+                    # Ritenta quelle fallite senza martellare un Drive offline.
+                    for target in targets:
+                        self._backup_attempted_targets.discard(f"{target}:{key}")
+                    self._backup_next_check_monotonic = max(
+                        self._backup_next_check_monotonic, time.monotonic() + 300
+                    )
+
             started = self.backup_data_async(
                 manual=False,
                 notify=False,
                 targets=targets,
+                on_complete=completed,
             )
             if not started:
                 for target in targets:
@@ -7544,38 +8108,76 @@ except BaseException as exc:
         runtime = data.get("runtime-state.json")
         if not isinstance(settings, dict):
             raise ValueError("settings.json mancante o non valido")
-        if activity is not None and not isinstance(activity, dict):
+        candidate = Settings()
+        for key, value in settings.items():
+            if key in Settings.__dataclass_fields__:
+                setattr(candidate, key, value)
+        candidate.sanitize()
+        if activity is not None and (
+            not isinstance(activity, dict)
+            or not isinstance(activity.get("days"), dict)
+        ):
             raise ValueError("activity-log.json non valido")
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError("runtime-state.json non valido")
+        if activity is not None:
+            archived = activity.get("archived_days", {})
+            index = activity.get("archived_day_index", {})
+            if (not isinstance(archived, dict) or not isinstance(index, dict)
+                    or (index and not isinstance(payload, StagedBackup))):
+                raise ValueError("Il backup deve contenere i dati storici, non riferimenti locali")
+            if set(activity["days"]) & (set(archived) | set(index)) or set(archived) & set(index):
+                raise ValueError("Giornata duplicata nello storico e nell'archivio")
+            for group in (activity["days"], archived):
+                for key, stats in group.items():
+                    validate_backup_day(key, stats)
+            for key, digest in index.items():
+                dt.date.fromisoformat(key)
+                archived_day_path(digest)
         return payload
 
     @staticmethod
     def _atomic_write_json(path: Path, payload: object) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(path.suffix + ".restore.tmp")
-        temp.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        temp.replace(path)
+        write_private_json(path, payload, compact=False)
 
     def _write_local_restore_safety_backup(self) -> Path:
         RESTORE_SAFETY_DIR.mkdir(parents=True, exist_ok=True)
         payload = self._build_backup_payload("pre-restore-safety")
+        # Restore is invoked on the GTK thread: preserve the latest in-memory
+        # seconds, not only the last periodic checkpoint on disk.
+        payload["data"]["activity-log.json"] = clone_json_tree(self.activity_log)
+        payload["data"]["runtime-state.json"] = self._runtime_state_payload()
         filename = (
             "workbreak-guard-before-restore-"
-            + dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            + dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             + ".json"
         )
         path = RESTORE_SAFETY_DIR / filename
-        path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        fd, name = tempfile.mkstemp(prefix=".restore-safety-", dir=path.parent)
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                dump_portable_backup(payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+            sync_directory(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
         return path
 
     def _apply_restored_backup(self, payload: dict) -> Path:
+        if self._restored_data_pending_restart or RESTORE_JOURNAL_FILE.exists():
+            raise RuntimeError("Riavvia prima di ripetere il ripristino")
+        if not self._reserve_backup_slot():
+            raise RuntimeError("Un backup è in corso. Riprova al termine.")
+        try:
+            return self._apply_restored_backup_reserved(payload)
+        finally:
+            self._release_backup_slot()
+
+    def _apply_restored_backup_reserved(self, payload: dict) -> Path:
+        self._validate_backup_payload(payload)
         safety_path = self._write_local_restore_safety_backup()
         current = Settings.load()
         data = payload["data"]
@@ -7597,7 +8199,13 @@ except BaseException as exc:
         for field_name in preserved_fields:
             restored_settings[field_name] = getattr(current, field_name)
 
-        self._atomic_write_json(CONFIG_FILE, restored_settings)
+        # Invalida i worker precedenti prima di sostituire i dati ripristinati.
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            self._activity_save_pending_payload = None
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
         activity = data.get("activity-log.json")
         if activity is None:
             activity = {
@@ -7607,38 +8215,23 @@ except BaseException as exc:
                 "balance_enabled_from": dt.date.today().isoformat(),
                 "balance_settlements": {},
             }
-        self._atomic_write_json(ACTIVITY_LOG_FILE, activity)
-        runtime = data.get("runtime-state.json")
-        if runtime is None:
-            try:
-                RUNTIME_STATE_FILE.unlink(missing_ok=True)
-            except Exception:
-                pass
-        else:
-            self._atomic_write_json(RUNTIME_STATE_FILE, runtime)
-        self.activity_log = self._load_activity_log()
+        activity = materialize_activity_archive(activity)
+        transaction = {"settings.json": restored_settings,
+                       "activity-log.json": activity,
+                       "runtime-state.json": data.get("runtime-state.json")}
+        write_private_json(RESTORE_JOURNAL_FILE, transaction)
+        # Keep the journal until the replacement process starts. Even if an
+        # old dialog writes stale settings, startup will replay the restore.
         self._restored_data_pending_restart = True
+        sync_directory(RESTORE_JOURNAL_FILE.parent)
+        apply_restore_journal(transaction, clear=False)
+        self.activity_log = self._load_activity_log()
         self._refresh_google_backup_settings_ui()
         return safety_path
 
     def _restart_after_restore(self) -> None:
-        try:
-            self._remove_pid_file()
-            subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                env=self._clean_subprocess_env(),
-            )
-        except Exception as exc:
-            self._show_backup_message(
-                self.settings_window,
-                "Riavvio non riuscito",
-                f"Chiudi e riapri manualmente WorkBreak Guard: {exc}",
-                error=True,
-            )
-            return
+        self._restart_requested = True
+        self._ui_watchdog_stop.set()
         Gtk.main_quit()
 
     def _restore_from_gio_source(
@@ -7647,38 +8240,43 @@ except BaseException as exc:
         parent: Optional[Gtk.Window],
         source_label: str,
     ) -> None:
-        temp_path: Optional[Path] = None
-        try:
-            local_path = source.get_path()
-            if local_path:
-                payload = self._validate_backup_payload(
-                    json.loads(Path(local_path).read_text(encoding="utf-8"))
-                )
-            else:
-                with tempfile.NamedTemporaryFile(
-                    prefix="workbreak-guard-restore-",
-                    suffix=".json",
-                    delete=False,
-                ) as handle:
-                    temp_path = Path(handle.name)
-                self._copy_gio_file_to_local(source, temp_path)
-                payload = self._validate_backup_payload(
-                    json.loads(temp_path.read_text(encoding="utf-8"))
-                )
-            self._confirm_and_apply_restore_payload(payload, parent, source_label)
-        except Exception as exc:
-            self._show_backup_message(
-                parent,
-                "Ci sono stati problemi",
-                f"Ripristino non riuscito: {exc}",
-                error=True,
-            )
-        finally:
-            if temp_path is not None:
-                try:
+        if getattr(self, "_google_restore_busy", False) or self._restored_data_pending_restart:
+            self._show_backup_message(parent, "Ripristino già in corso", "Attendi il termine del ripristino.")
+            return
+        self._set_google_restore_busy(parent, True)
+        def worker():
+            temp_path = None
+            payload = None
+            error = ""
+            try:
+                local_path = source.get_path()
+                if local_path:
+                    payload = read_portable_backup(Path(local_path))
+                else:
+                    with tempfile.NamedTemporaryFile(prefix="workbreak-guard-restore-", suffix=".json", delete=False) as handle:
+                        temp_path = Path(handle.name)
+                    self._copy_gio_file_to_local(source, temp_path)
+                    payload = read_portable_backup(temp_path)
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+            finally:
+                if temp_path is not None:
                     temp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            def finish():
+                try:
+                    if error:
+                        self._show_backup_message(parent, "Ci sono stati problemi", f"Ripristino non riuscito: {error}", error=True)
+                    elif not self._restored_data_pending_restart and not getattr(self, "_quitting", False):
+                        self._confirm_and_apply_restore_payload(payload, parent, source_label)
+                finally:
+                    self._set_google_restore_busy(parent, False)
+                return False
+            GLib.idle_add(finish)
+        try:
+            threading.Thread(target=worker, daemon=True, name="wbg-local-restore").start()
+        except RuntimeError as exc:
+            self._set_google_restore_busy(parent, False)
+            self._show_backup_message(parent, "Ripristino non riuscito", str(exc), error=True)
 
     def restore_from_backup(
         self, parent: Optional[Gtk.Window] = None
@@ -7757,9 +8355,7 @@ except BaseException as exc:
                 temp_path = Path(handle.name)
             source = Gio.File.new_for_uri(source_uri)
             self._copy_gio_file_to_local(source, temp_path)
-            payload = self._validate_backup_payload(
-                json.loads(temp_path.read_text(encoding="utf-8"))
-            )
+            payload = read_portable_backup(temp_path)
         except Exception as exc:
             error_text = str(exc).strip() or exc.__class__.__name__
         finally:
@@ -7783,8 +8379,8 @@ except BaseException as exc:
         payload: Optional[dict],
         error_text: str,
     ) -> bool:
-        self._set_google_restore_busy(parent, False)
         if error_text or payload is None:
+            self._set_google_restore_busy(parent, False)
             self._show_backup_message(
                 parent,
                 "Backup Google Drive non trovato",
@@ -7796,7 +8392,11 @@ except BaseException as exc:
             )
             return False
 
-        self._confirm_and_apply_restore_payload(payload, parent, source_label)
+        try:
+            if not self._restored_data_pending_restart and not getattr(self, "_quitting", False):
+                self._confirm_and_apply_restore_payload(payload, parent, source_label)
+        finally:
+            self._set_google_restore_busy(parent, False)
         return False
 
     def _confirm_and_apply_restore_payload(
@@ -7920,6 +8520,7 @@ except BaseException as exc:
             except Exception:
                 continue
             if self._sync_special_workday_flag(day, days.get(day_key)):
+                self._normalize_extra_allocations_for_day(day)
                 changed = True
         if changed:
             self._recalculate_pause_credits()
@@ -7952,6 +8553,8 @@ except BaseException as exc:
         custom = custom_day_off_label(day, self.settings.custom_days_off)
         if custom:
             return custom
+        if day.isoformat() in self.settings.custom_holidays:
+            return "Festività personalizzata"
         return None
 
     def special_workday_reason(self, day: dt.date) -> Optional[str]:
@@ -8766,26 +9369,18 @@ except BaseException as exc:
         compact: bool = True,
         suffix: str = ".tmp",
     ) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + suffix)
-        text = json.dumps(
-            payload,
-            ensure_ascii=False,
-            separators=(",", ":") if compact else None,
-            indent=None if compact else 2,
-        )
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        write_private_json(path, payload, compact=compact)
 
     def _clear_runtime_state(self) -> None:
         self.runtime_save_counter = 0
         with self._runtime_write_lock:
+            self._last_committed_runtime = None
             self._runtime_write_generation += 1
             self._runtime_write_pending = None
-        try:
-            RUNTIME_STATE_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+            try:
+                RUNTIME_STATE_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _runtime_write_worker(self, generation: int, payload: dict) -> None:
         temp = RUNTIME_STATE_FILE.with_name(
@@ -8794,16 +9389,13 @@ except BaseException as exc:
         )
         try:
             RUNTIME_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            text = json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            temp.write_text(text, encoding="utf-8")
+            write_private_json(temp, payload)
             with self._runtime_write_lock:
-                current = generation == self._runtime_write_generation
-            if current:
-                temp.replace(RUNTIME_STATE_FILE)
+                if generation == self._runtime_write_generation:
+                    temp.replace(RUNTIME_STATE_FILE)
+                    self._last_committed_runtime = {
+                        key: value for key, value in payload.items() if key != "saved_at"
+                    }
         except Exception:
             pass
         finally:
@@ -8858,6 +9450,11 @@ except BaseException as exc:
             return
 
         with self._runtime_write_lock:
+            comparable = {key: value for key, value in payload.items() if key != "saved_at"}
+            if (not force and not self._runtime_write_busy
+                    and comparable == getattr(self, "_last_committed_runtime", None)
+                    and RUNTIME_STATE_FILE.exists()):
+                return
             self._runtime_write_generation += 1
             generation = self._runtime_write_generation
         # Anche le azioni esplicite vengono accodate: un disco lento, GVFS o una
@@ -8865,6 +9462,11 @@ except BaseException as exc:
         self._queue_runtime_state_write(generation, payload)
 
     def _save_runtime_state_sync_for_exit(self) -> None:
+        if getattr(self, "_restored_data_pending_restart", False):
+            return
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
         payload = self._runtime_state_payload()
         if payload is None:
             try:
@@ -8895,11 +9497,16 @@ except BaseException as exc:
             return False
         try:
             raw = json.loads(RUNTIME_STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
+            if not isinstance(raw, dict) or int(raw.get("schema_version", 0)) not in range(1, 10):
+                raise ValueError("Versione dello stato non valida")
+        except (ValueError, TypeError, OverflowError):
+            quarantine = RUNTIME_STATE_FILE.with_name(
+                f"{RUNTIME_STATE_FILE.name}.broken.{time.time_ns()}.json"
+            )
+            RUNTIME_STATE_FILE.rename(quarantine)
             self._clear_runtime_state()
             return False
-        if not isinstance(raw, dict) or int(raw.get("schema_version", 0)) not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
-            self._clear_runtime_state()
+        except OSError:
             return False
 
         phase = str(raw.get("phase", "work"))
@@ -9157,8 +9764,142 @@ except BaseException as exc:
         self.waiting_grace_choice = False
         self._show_stop_alert(immediate=True)
 
+    def _connect_sleep_monitor(self, _source, result, _data=None) -> None:
+        try:
+            self._sleep_bus = Gio.bus_get_finish(result)
+            self._sleep_subscription = self._sleep_bus.signal_subscribe(
+                "org.freedesktop.login1", "org.freedesktop.login1.Manager",
+                "PrepareForSleep", "/org/freedesktop/login1", None,
+                Gio.DBusSignalFlags.NONE, self._on_prepare_for_sleep, None,
+            )
+            self._acquire_sleep_inhibitor()
+        except Exception:
+            # Monotonic/wall gap detection remains the fallback.
+            self._sleep_bus = None
+
+    def _acquire_sleep_inhibitor(self) -> None:
+        """Request a bounded logind delay lock without blocking GTK."""
+        if (self._sleep_bus is None or self._sleep_inhibitor_fd is not None
+                or self._sleep_inhibitor_pending or self._system_sleeping):
+            return
+        self._sleep_inhibitor_pending = True
+        generation = self._sleep_inhibitor_generation
+        try:
+            self._sleep_bus.call_with_unix_fd_list(
+                "org.freedesktop.login1", "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager", "Inhibit",
+                GLib.Variant("(ssss)", ("sleep", APP_NAME,
+                    "Save work and timer checkpoints", "delay")),
+                GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE,
+                3000, None, None, self._finish_sleep_inhibitor, generation,
+            )
+        except Exception as exc:
+            self._sleep_inhibitor_pending = False
+            print(f"Delay inhibitor non disponibile: {exc}", file=sys.stderr)
+
+    def _finish_sleep_inhibitor(self, connection, result, generation) -> None:
+        self._sleep_inhibitor_pending = False
+        try:
+            reply, descriptors = connection.call_with_unix_fd_list_finish(result)
+            fd = descriptors.get(reply.unpack()[0])
+            if (generation != self._sleep_inhibitor_generation
+                    or self._system_sleeping or self._sleep_inhibitor_fd is not None
+                    or self._ui_watchdog_stop.is_set()):
+                os.close(fd)
+                if (generation != self._sleep_inhibitor_generation
+                        and not self._system_sleeping and not self._ui_watchdog_stop.is_set()):
+                    self._acquire_sleep_inhibitor()
+            else:
+                self._sleep_inhibitor_fd = fd
+        except Exception as exc:
+            print(f"Delay inhibitor non disponibile: {exc}", file=sys.stderr)
+
+    def _release_sleep_inhibitor(self) -> None:
+        self._sleep_inhibitor_generation = getattr(self, "_sleep_inhibitor_generation", 0) + 1
+        fd = getattr(self, "_sleep_inhibitor_fd", None)
+        self._sleep_inhibitor_fd = None
+        if fd is not None:
+            os.close(fd)
+
+    def _checkpoint_before_sleep(self) -> None:
+        """Invalidate pending writes, then synchronously persist current state."""
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            self._activity_save_pending_payload = None
+        with self._runtime_write_lock:
+            self._runtime_write_generation += 1
+            self._runtime_write_pending = None
+        self._prune_activity_log_for_save()
+        write_private_json(ACTIVITY_LOG_FILE, self.activity_log)
+        payload = self._runtime_state_payload()
+        if payload is None:
+            RUNTIME_STATE_FILE.unlink(missing_ok=True)
+        else:
+            write_private_json(RUNTIME_STATE_FILE, payload)
+        sync_directory(CONFIG_DIR)
+        self._last_committed_runtime = (
+            {key: value for key, value in payload.items() if key != "saved_at"}
+            if payload is not None else None
+        )
+        self.stats_save_counter = self.runtime_save_counter = 0
+
+    def _on_prepare_for_sleep(self, _connection, _sender, _path,
+                              _interface, _signal, parameters, _data=None) -> None:
+        sleeping, = parameters.unpack()
+        was_sleeping = getattr(self, "_system_sleeping", False)
+        self._system_sleeping = bool(sleeping)
+        if sleeping and not was_sleeping:
+            self._sleep_started_wall = dt.datetime.now()
+        elif not sleeping and was_sleeping:
+            started = getattr(self, "_sleep_started_wall", None)
+            prompt_at = getattr(self, "call_presence_prompt_at", None)
+            if started is not None and prompt_at is not None:
+                self.call_presence_prompt_at = prompt_at + max(
+                    dt.timedelta(), dt.datetime.now() - started
+                )
+            self._sleep_started_wall = None
+        self._slack_detection_generation = getattr(self, "_slack_detection_generation", 0) + 1
+        self._slack_next_detection_monotonic = 0.0
+        self._tick_last_mono = time.monotonic()
+        self._tick_last_wall = time.time()
+        self._tick_remainder = 0.0
+        if sleeping:
+            try:
+                if not self._restored_data_pending_restart:
+                    self._checkpoint_before_sleep()
+            except Exception as exc:
+                print(f"Checkpoint prima della sospensione non riuscito: {exc}", file=sys.stderr)
+            finally:
+                self._release_sleep_inhibitor()
+        else:
+            self._acquire_sleep_inhibitor()
+            # Absence retention must not expire solely because the machine slept.
+            if self.slack_call_end_missing_since is not None:
+                self.slack_call_end_missing_since = time.monotonic()
+                self.slack_call_end_missing_wall_at = dt.datetime.now()
+
     def tick(self) -> bool:
-        now = dt.datetime.now()
+        current_mono = time.monotonic()
+        current_wall = time.time()
+        steps, remainder = elapsed_tick_budget(
+            self._tick_last_mono, self._tick_last_wall,
+            current_mono, current_wall, self._tick_remainder,
+        )
+        self._tick_last_mono = current_mono
+        self._tick_last_wall = current_wall
+        self._tick_remainder = remainder
+        if getattr(self, "_system_sleeping", False):
+            self._tick_remainder = 0.0
+            return True
+        now = dt.datetime.fromtimestamp(current_wall)
+        for index in range(steps):
+            step_now = now - dt.timedelta(seconds=steps - index - 1)
+            # Never backdate a sample into yesterday after a day rollover.
+            if step_now.date() == now.date():
+                self._tick_one_second(step_now)
+        return True
+
+    def _tick_one_second(self, now: dt.datetime) -> bool:
         if self._restored_data_pending_restart:
             self.clock.hide()
             self._update_ui()
@@ -10384,10 +11125,17 @@ except BaseException as exc:
         }
         try:
             loaded = json.loads(ACTIVITY_LOG_FILE.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("days", {}), dict):
-                raw = loaded
-        except Exception:
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("days", {}), dict):
+                raise ValueError("Storico attività non valido")
+            raw = loaded
+        except FileNotFoundError:
             pass
+        except (ValueError, UnicodeError):
+            # Conserva il file originale per un recupero manuale.
+            quarantine = ACTIVITY_LOG_FILE.with_name(
+                f"{ACTIVITY_LOG_FILE.name}.broken.{time.time_ns()}.json"
+            )
+            ACTIVITY_LOG_FILE.rename(quarantine)
 
         try:
             previous_schema = int(raw.get("schema_version", 0) or 0)
@@ -10395,6 +11143,10 @@ except BaseException as exc:
             previous_schema = 0
         raw["schema_version"] = 6
         raw.setdefault("days", {})
+        if not isinstance(raw.get("archived_day_index"), dict):
+            raw["archived_day_index"] = {}
+        if not isinstance(raw.get("archived_balance_deltas"), dict):
+            raw["archived_balance_deltas"] = {}
         if not isinstance(raw.get("pending_call_reports"), list):
             raw["pending_call_reports"] = []
         if not isinstance(raw.get("balance_settlements"), dict):
@@ -10503,11 +11255,26 @@ except BaseException as exc:
         days = self.activity_log.setdefault("days", {})
         # Conserva due anni di attività e progetti: memoria utile per molti mesi
         # senza crescita illimitata.
-        for key in sorted(days)[:-730]:
-            days.pop(key, None)
-        for stats in days.values():
-            if isinstance(stats, dict) and isinstance(stats.get("activities"), list):
-                stats["activities"] = stats["activities"][-500:]
+        if len(days) > 730:
+            archived = self.activity_log.setdefault("archived_balance_deltas", {})
+            for key in sorted(days)[:-730]:
+                try:
+                    day = dt.date.fromisoformat(key)
+                except ValueError:
+                    continue
+                stats = days[key]
+                # Never discard an unclosed day whose balance is not finalized.
+                if not isinstance(stats, dict) or not stats.get("day_closed"):
+                    continue
+                try:
+                    digest = store_archived_day(stats)
+                except (OSError, ValueError, TypeError) as exc:
+                    print(f"Archivio storico non salvato: {exc}", file=sys.stderr)
+                    continue
+                self.activity_log.setdefault("archived_day_index", {})[key] = digest
+                archived[key] = self._stored_balance_delta(day)
+                days.pop(key)
+        # Do not truncate event details; old closed days move to disk.
 
     def _write_activity_generation(self, generation: int) -> None:
         try:
@@ -10527,12 +11294,7 @@ except BaseException as exc:
         )
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            text = json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            temp.write_text(text, encoding="utf-8")
+            write_private_json(temp, payload)
             try:
                 current_generation = int(
                     self._activity_generation_file.read_text(
@@ -10541,8 +11303,10 @@ except BaseException as exc:
                 )
             except Exception:
                 current_generation = generation
-            if current_generation == generation:
-                temp.replace(ACTIVITY_LOG_FILE)
+            with self._activity_save_lock:
+                if (current_generation == generation
+                        and self._activity_save_generation == generation):
+                    temp.replace(ACTIVITY_LOG_FILE)
         except Exception:
             pass
         finally:
@@ -10575,15 +11339,15 @@ except BaseException as exc:
 
     def _activity_log_snapshot(self) -> object:
         self._prune_activity_log_for_save()
-        # Il worker serializza fuori dal thread GTK. La struttura viene mutata
-        # soltanto dal main loop; se cambia durante la serializzazione, il save
-        # successivo accodato sostituisce comunque questo snapshot.
-        return self.activity_log
+        # Il worker deve ricevere una fotografia indipendente dal main loop.
+        return clone_json_tree(self.activity_log)
 
     def _start_activity_log_save_process(self) -> None:
         # os.fork() in un processo GTK già multithread può restare bloccato negli
         # handler at-fork di GLib/Python. Era la causa più probabile dei freeze
         # irreversibili che comparivano dopo alcuni cicli di salvataggio.
+        if getattr(self, "_restored_data_pending_restart", False):
+            return
         self.stats_save_counter = 0
         self._activity_save_generation += 1
         generation = self._activity_save_generation
@@ -10608,9 +11372,13 @@ except BaseException as exc:
         self._start_activity_log_save_process()
 
     def _save_activity_log_sync_for_exit(self) -> None:
+        if getattr(self, "_restored_data_pending_restart", False):
+            return
         self._prune_activity_log_for_save()
-        self._activity_save_generation += 1
-        generation = self._activity_save_generation
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            generation = self._activity_save_generation
+            self._activity_save_pending_payload = None
         self._write_activity_generation(generation)
         try:
             self._write_json_atomic_file(
@@ -10625,8 +11393,15 @@ except BaseException as exc:
 
     def _stats_for(self, day: dt.date) -> dict:
         days = self.activity_log.setdefault("days", {})
+        key = day.isoformat()
+        index = self.activity_log.get("archived_day_index", {})
+        if key not in days and key in index:
+            # Promote only the day being modified; a later save archives it again.
+            days[key] = load_archived_day(index[key])
+            index.pop(key)
+            self.activity_log.get("archived_balance_deltas", {}).pop(key, None)
         stats = days.setdefault(
-            day.isoformat(),
+            key,
             {
                 "work_seconds": 0,
                 "break_seconds": 0,
@@ -10661,10 +11436,12 @@ except BaseException as exc:
         stats.setdefault("day_closed", False)
         stats.setdefault("close_choice", "")
         stats.setdefault("balance_delta_seconds", None)
-        special_reason = self.special_workday_reason(day)
-        if special_reason:
-            stats["special_workday"] = True
-            stats["special_workday_label"] = special_reason
+        # Do not let later calendar changes relabel a finalized historical day.
+        if not (stats.get("day_closed") and day < dt.date.today()):
+            special_reason = self.special_workday_reason(day)
+            if special_reason:
+                stats["special_workday"] = True
+                stats["special_workday_label"] = special_reason
         return stats
 
     def _ensure_target_snapshot(self, day: dt.date, stats: Optional[dict] = None, overwrite: bool = False) -> dict:
@@ -10677,10 +11454,28 @@ except BaseException as exc:
             stats["weekly_target_seconds"] = weekly_target
         if overwrite or "active_days_snapshot" not in stats:
             stats["active_days_snapshot"] = list(self.settings.active_days)
+        if overwrite or not (stats.get("day_closed") and day < dt.date.today()):
+            for key, value in (
+                ("regular_pause_credit_minutes_snapshot", self.settings.regular_pause_credit_minutes),
+                ("daily_pause_extra_credit_minutes_snapshot", self.settings.daily_pause_extra_credit_minutes),
+            ):
+                if overwrite or key not in stats:
+                    stats[key] = value
         return stats
 
+    def _history_day_keys(self) -> set[str]:
+        return set(self.activity_log.get("days", {})) | set(self.activity_log.get("archived_day_index", {}))
+
+    def _history_day_stats(self, day: dt.date) -> dict:
+        key = day.isoformat()
+        days = self.activity_log.get("days", {})
+        if key in days:
+            return days[key]
+        digest = self.activity_log.get("archived_day_index", {}).get(key)
+        return load_archived_day(digest) if digest is not None else {}
+
     def _daily_target_seconds_for(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         try:
             value = int(stats.get("daily_target_seconds", self.settings.daily_target_hours * 3600))
         except Exception:
@@ -10688,7 +11483,7 @@ except BaseException as exc:
         return max(0, value)
 
     def _weekly_target_seconds_for(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         default = self.settings.daily_target_hours * 3600 * len(self.settings.active_days)
         try:
             value = int(stats.get("weekly_target_seconds", default))
@@ -10697,13 +11492,15 @@ except BaseException as exc:
         return max(0, value)
 
     def _is_special_workday(self, day: dt.date, stats: Optional[dict] = None) -> bool:
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
+        if stats.get("day_closed") and day < dt.date.today() and "regular_target_at_close" in stats:
+            return not bool(stats["regular_target_at_close"]) and int(stats.get("work_seconds", 0)) > 0
         if bool(stats.get("special_workday", False)):
             return True
         return bool(self._base_nonworking_reason(day)) and int(stats.get("work_seconds", 0)) > 0
 
     def _special_workday_label(self, day: dt.date, stats: Optional[dict] = None) -> str:
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         stored = str(stats.get("special_workday_label", "")).strip()
         if stored:
             return stored
@@ -10724,6 +11521,8 @@ except BaseException as exc:
         if stats is None:
             stats = self.activity_log.get("days", {}).get(day.isoformat())
         if not isinstance(stats, dict):
+            return False
+        if stats.get("day_closed") and day < dt.date.today():
             return False
         worked = (
             bool(has_work)
@@ -10754,9 +11553,11 @@ except BaseException as exc:
         self, day: dt.date, stats: Optional[dict] = None
     ) -> int:
         """Quota ordinaria maturata: valore configurato per ogni blocco iniziato di 2 ore."""
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         work = max(0, int(stats.get("work_seconds", 0)))
-        credit_per_block = self.regular_pause_credit_per_break_seconds()
+        credit_per_block = 60 * clamp_int(
+            stats.get("regular_pause_credit_minutes_snapshot", self.settings.regular_pause_credit_minutes), 0, 60
+        )
         if work <= 0 or credit_per_block <= 0:
             return 0
         blocks = max(
@@ -10770,19 +11571,26 @@ except BaseException as exc:
         self, day: dt.date, stats: Optional[dict] = None
     ) -> int:
         """Tetto giornaliero: quota ordinaria maturata + abbuono extra giornaliero."""
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         work = max(0, int(stats.get("work_seconds", 0)))
         if work <= 0:
             return 0
         base = self.regular_pause_base_credit_limit_seconds(day, stats)
-        extra = max(0, int(self.settings.daily_pause_extra_credit_minutes)) * 60
+        extra = 60 * clamp_int(
+            stats.get("daily_pause_extra_credit_minutes_snapshot", self.settings.daily_pause_extra_credit_minutes), 0, 240
+        )
         return base + extra
 
     def credited_break_for_day_seconds(
         self, day: dt.date, stats: Optional[dict] = None
     ) -> int:
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         stored = max(0, int(stats.get("credited_break_seconds", 0)))
+        # Legacy closed days lack the historical rate. Do not invent it or
+        # silently recalculate the credit with today's settings.
+        if (stats.get("day_closed") and day < dt.date.today()
+                and "regular_pause_credit_minutes_snapshot" not in stats):
+            return stored
         eligible = max(
             stored,
             max(0, int(stats.get("regular_break_eligible_seconds", stored))),
@@ -10810,6 +11618,8 @@ except BaseException as exc:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
                 continue
+            if stats.get("day_closed") and day < dt.date.today():
+                continue
             before = max(0, int(stats.get("credited_break_seconds", 0)))
             after = self.credited_break_for_day_seconds(day, stats)
             if before != after:
@@ -10820,7 +11630,7 @@ except BaseException as exc:
 
     def daily_counted_seconds(self, day: dt.date) -> int:
         """Tempo utile per l'obiettivo: lavoro + sola pausa terminata entro il countdown."""
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         work = max(0, int(stats.get("work_seconds", 0)))
         credited_break = self.credited_break_for_day_seconds(day, stats)
         return work + credited_break
@@ -10882,12 +11692,32 @@ except BaseException as exc:
             except Exception:
                 continue
             if closure_day <= day:
-                total += max(0, int(settlement.get("closed_extra_seconds", 0)))
+                try:
+                    total += max(0, int(settlement.get("closed_extra_seconds", 0)))
+                except (ValueError, TypeError, OverflowError):
+                    continue
+        return total
+
+    def _archived_balance_through(self, day: dt.date, *, inclusive: bool) -> int:
+        days = self.activity_log.get("days", {})
+        archived = self.activity_log.get("archived_balance_deltas", {})
+        if not isinstance(archived, dict):
+            return 0
+        total = 0
+        for key, value in archived.items():
+            if key in days:
+                continue
+            try:
+                archived_day = dt.date.fromisoformat(key)
+                if archived_day < day or (inclusive and archived_day == day):
+                    total += int(value)
+            except (ValueError, TypeError, OverflowError):
+                continue
         return total
 
     def active_time_balance_seconds(self, through_day: Optional[dt.date] = None) -> int:
         through = through_day or dt.date.today()
-        total = 0
+        total = self._archived_balance_through(through, inclusive=True)
         for day_key in self.activity_log.get("days", {}):
             try:
                 day = dt.date.fromisoformat(day_key)
@@ -10899,7 +11729,7 @@ except BaseException as exc:
         return total - self._settled_balance_seconds_through(through)
 
     def time_balance_before_day_seconds(self, day: dt.date) -> int:
-        total = 0
+        total = self._archived_balance_through(day, inclusive=False)
         for day_key in self.activity_log.get("days", {}):
             try:
                 stored_day = dt.date.fromisoformat(day_key)
@@ -10935,7 +11765,7 @@ except BaseException as exc:
             if period_key in settlements:
                 continue
             closure_day = self._extra_closure_date(year, month)
-            if closure_day > today:
+            if closure_day > today or closure_day < activation:
                 continue
             balance_before_closure = self.active_time_balance_seconds(
                 closure_day - dt.timedelta(days=1)
@@ -10953,6 +11783,7 @@ except BaseException as exc:
     def _finalize_balance_day(self, day: dt.date, choice: str) -> None:
         stats = self._stats_for(day)
         self._ensure_target_snapshot(day, stats)
+        stats["regular_target_at_close"] = self.day_has_regular_target(day)
         stats["day_closed"] = True
         stats["close_choice"] = choice
         stats["balance_delta_seconds"] = self._daily_balance_delta_now(day)
@@ -10981,6 +11812,7 @@ except BaseException as exc:
             has_data = int(stats.get("work_seconds", 0)) + int(stats.get("break_seconds", 0)) > 0
             if has_data and not bool(stats.get("day_closed", False)):
                 self._ensure_target_snapshot(day, stats)
+                stats["regular_target_at_close"] = self.day_has_regular_target(day)
                 stats["day_closed"] = True
                 stats["close_choice"] = "Chiusura automatica al riavvio"
                 stats["balance_delta_seconds"] = self._daily_balance_delta_now(day)
@@ -10989,6 +11821,9 @@ except BaseException as exc:
             self._save_activity_log()
 
     def day_has_regular_target(self, day: dt.date) -> bool:
+        stats = self._history_day_stats(day)
+        if stats.get("day_closed") and day < dt.date.today() and "regular_target_at_close" in stats:
+            return bool(stats["regular_target_at_close"])
         return day.weekday() in self.settings.active_days and self._base_nonworking_reason(day) is None
 
     def daily_remaining_seconds(self, day: dt.date) -> int:
@@ -11010,7 +11845,7 @@ except BaseException as exc:
         total = 0
         cursor = start
         while cursor <= end:
-            stats = self.activity_log.get("days", {}).get(cursor.isoformat(), {})
+            stats = self._history_day_stats(cursor)
             if not self._is_special_workday(cursor, stats):
                 total += max(0, int(stats.get("work_seconds", 0)))
                 total += self.credited_break_for_day_seconds(cursor, stats)
@@ -11031,14 +11866,14 @@ except BaseException as exc:
 
     def regular_day_extra_seconds(self, day: dt.date) -> int:
         """Lavoro effettivo oltre l'obiettivo della singola giornata ordinaria."""
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if self._is_special_workday(day, stats) or not self.day_has_regular_target(day):
             return 0
         work = max(0, int(stats.get("work_seconds", 0)))
         return max(0, work - self._daily_target_seconds_for(day))
 
     def special_day_extra_seconds(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if not self._is_special_workday(day, stats):
             return 0
         return max(0, int(stats.get("work_seconds", 0)))
@@ -11048,7 +11883,7 @@ except BaseException as exc:
 
     def month_extra_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11059,7 +11894,7 @@ except BaseException as exc:
 
     def month_special_extra_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11070,7 +11905,7 @@ except BaseException as exc:
 
     def month_regular_extra_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11082,7 +11917,7 @@ except BaseException as exc:
     def month_weekly_extra_seconds(self, year: int, month: int) -> int:
         """Compatibilità: totale mensile degli EXTRA oltre obiettivo giornaliero."""
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11102,8 +11937,9 @@ except BaseException as exc:
         total_extra = self.total_extra_for_day_seconds(day)
         if total_extra <= 0:
             return []
-        self._normalize_extra_allocations_for_day(day)
-        rows = self._activity_totals_for(day, include_unclassified=True)
+        stats = self._history_day_stats(day)
+        self._normalize_extra_allocations_for_day(day, stats)
+        rows = self._activity_totals_for(day, include_unclassified=True, stats=stats)
         result = []
         for item in rows:
             attributed = max(0, int(item.get("extra_seconds", 0)))
@@ -11205,14 +12041,15 @@ except BaseException as exc:
         target = self._daily_target_seconds_for(day)
         return max(0, after_work - target) - max(0, before_work - target)
 
-    def _normalize_extra_allocations_for_day(self, day: dt.date) -> None:
+    def _normalize_extra_allocations_for_day(self, day: dt.date, stats: Optional[dict] = None) -> None:
         """Mantiene la somma EXTRA dei lavori uguale all'EXTRA reale del giorno.
 
         I secondi nuovi vengono attribuiti esattamente mentre sono registrati.
         Per lo storico precedente alla patch, o dopo modifiche manuali, l'eventuale
         differenza residua viene ricostruita partendo dai lavori più recenti.
         """
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        if stats is None:
+            stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
         if not isinstance(stats, dict):
             return
         totals = [item for item in stats.get("activity_totals", []) if isinstance(item, dict)]
@@ -11458,7 +12295,7 @@ except BaseException as exc:
         return total
 
     def unclassified_time_seconds(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if not isinstance(stats, dict):
             return 0
         total_work = max(0, int(stats.get("work_seconds", 0)))
@@ -11745,15 +12582,13 @@ except BaseException as exc:
 
     def month_overtime_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key, stats in self.activity_log.get("days", {}).items():
-            if not isinstance(stats, dict):
-                continue
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
-            except Exception:
+            except ValueError:
                 continue
             if day.year == year and day.month == month:
-                total += max(0, int(stats.get("overtime_seconds", 0)))
+                total += max(0, int(self._history_day_stats(day).get("overtime_seconds", 0)))
         return total
 
     @staticmethod
@@ -11765,7 +12600,7 @@ except BaseException as exc:
 
     def build_day_task_list(self, day: dt.date) -> str:
         """Restituisce soltanto i lavori del giorno, uno per riga e senza formattazione."""
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         rows = self._activity_totals_for(day, include_unclassified=False)
         names: list[str] = []
         seen: set[tuple[str, str]] = set()
@@ -11795,16 +12630,7 @@ except BaseException as exc:
 
     def build_day_plain_text(self, day: dt.date) -> str:
         """Genera un riepilogo testuale con le stesse regole del Markdown."""
-        stats = self.activity_log.get("days", {}).get(
-            day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self._history_day_stats(day)
         rows = self._activity_totals_for(day, include_unclassified=True)
         extra_rows = self.extra_activity_rows_for_day(day)
         lines = [
@@ -11969,16 +12795,7 @@ except BaseException as exc:
         return "\n".join(lines)
 
     def build_day_markdown(self, day: dt.date) -> str:
-        stats = self.activity_log.get("days", {}).get(
-            day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self._history_day_stats(day)
         rows = self._activity_totals_for(day, include_unclassified=True)
         extra_rows = self.extra_activity_rows_for_day(day)
         lines = [f"# {format_italian_markdown_date(day)}", "", "## Lavori", ""]
@@ -12126,14 +12943,15 @@ except BaseException as exc:
         special_total = 0
         regular_total = 0
         rows: list[tuple[dt.date, int, int, int]] = []
-        for day_key, stats in self.activity_log.get("days", {}).items():
-            if not isinstance(stats, dict):
-                continue
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
-            except Exception:
+            except ValueError:
                 continue
             if day.year != year or day.month != month:
+                continue
+            stats = self._history_day_stats(day)
+            if not isinstance(stats, dict):
                 continue
             overtime = max(0, int(stats.get("overtime_seconds", 0)))
             regular_extra = self.regular_day_extra_seconds(day)
@@ -12230,8 +13048,10 @@ except BaseException as exc:
         values.sort(key=lambda item: (item[0], item[1].casefold()), reverse=True)
         return [name for _last_used, name in values]
 
-    def _activity_totals_for(self, day: dt.date, include_unclassified: bool = False) -> list[dict]:
-        stats = self.activity_log.get("days", {}).get(day.isoformat())
+    def _activity_totals_for(self, day: dt.date, include_unclassified: bool = False,
+                             stats: Optional[dict] = None) -> list[dict]:
+        if stats is None:
+            stats = self._history_day_stats(day)
         if not isinstance(stats, dict):
             return []
         rows = []
@@ -12449,9 +13269,12 @@ except BaseException as exc:
         if self.indicator is None:
             return
         label = self.compact_indicator_label()
+        if getattr(self, "_last_indicator_label", None) == (self.indicator, label):
+            return
         try:
             if hasattr(self.indicator, "set_label"):
                 self.indicator.set_label(label, "88m88 · 88h88 da fare")
+                self._last_indicator_label = (self.indicator, label)
         except Exception:
             pass
 
@@ -12632,23 +13455,38 @@ except BaseException as exc:
         if progress:
             text = f"{text}\n{progress}"
         self._update_indicator_label()
-        if self.indicator_status_item:
+        if self.indicator_status_item and self.indicator_status_item.get_label() != text:
             self.indicator_status_item.set_label(text)
         if self.indicator_toggle_item:
-            self.indicator_toggle_item.set_label(
-                "Disattiva Promemoria" if self.settings.enabled else "Riattiva promemoria"
-            )
+            toggle = "Disattiva Promemoria" if self.settings.enabled else "Riattiva promemoria"
+            if self.indicator_toggle_item.get_label() != toggle:
+                self.indicator_toggle_item.set_label(toggle)
         if self.control_window:
             self.control_window.update(text, self.settings.enabled)
         if self.settings_window and self.settings_window.get_visible():
             try:
-                self.settings_window.enabled.set_active(self.settings.enabled)
+                if self.settings_window.enabled.get_active() != self.settings.enabled:
+                    self.settings_window.enabled.set_active(self.settings.enabled)
             except Exception:
                 pass
 
     def quit(self) -> None:
+        if getattr(self, "_quitting", False):
+            return
+        self._quitting = True
         self._ui_watchdog_stop.set()
-        self._activity_save_generation += 1
+        if self._sleep_bus is not None and self._sleep_subscription:
+            self._sleep_bus.signal_unsubscribe(self._sleep_subscription)
+            self._sleep_subscription = 0
+        if self._restored_data_pending_restart:
+            self._stop_slack_notification_monitor()
+            self._release_sleep_inhibitor()
+            self._remove_pid_file()
+            Gtk.main_quit()
+            return
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            self._activity_save_pending_payload = None
         self._write_activity_generation(self._activity_save_generation)
         self._stop_slack_notification_monitor()
         for dialog in list(self._message_dialogs):
@@ -12664,11 +13502,40 @@ except BaseException as exc:
             self._finish_slack_call_tracking(ask_description=False)
         self._save_activity_log_sync_for_exit()
         self._save_runtime_state_sync_for_exit()
+        self._clean_shutdown = True
+        self._release_sleep_inhibitor()
         self._remove_pid_file()
         Gtk.main_quit()
 
     def run(self) -> None:
         Gtk.main()
+
+def acquire_instance_lock() -> Optional[int]:
+    """Hold one advisory lock per configuration directory for the process lifetime."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    inherited = os.environ.pop("WBG_RESTART_LOCK_FD", "")
+    if inherited:
+        try:
+            fd = int(inherited)
+            descriptor = os.fstat(fd)
+            target = INSTANCE_LOCK_FILE.stat()
+            if (descriptor.st_dev, descriptor.st_ino) == (target.st_dev, target.st_ino):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(fd, False)
+                return fd
+        except (ValueError, OSError):
+            pass
+    fd = os.open(INSTANCE_LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
 
 def request_change_activity_from_running_instance() -> bool:
     if not hasattr(signal, "SIGUSR1"):
@@ -12686,10 +13553,7 @@ def request_change_activity_from_running_instance() -> bool:
         os.kill(pid, signal.SIGUSR1)
         return True
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError, OSError):
-        try:
-            PID_FILE.unlink()
-        except Exception:
-            pass
+        # Only the owning process removes its PID file; a startup may be concurrent.
         return False
 
 
@@ -12705,15 +13569,81 @@ def main() -> int:
     if "--status-autostart" in sys.argv:
         print("enabled" if is_autostart_enabled() else "disabled")
         return 0
+    if "--archive-status" in sys.argv or "--archive-cleanup" in sys.argv:
+        fd = None
+        try:
+            fd = acquire_instance_lock()
+            if fd is None:
+                raise RuntimeError("Chiudi WorkBreak Guard prima della manutenzione")
+            cleanup = "--archive-cleanup" in sys.argv and "--apply" in sys.argv
+            print(json.dumps(archive_space_status(cleanup=cleanup), indent=2))
+            return 0
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            print(f"Manutenzione archivio non riuscita: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if fd is not None:
+                os.close(fd)
+    if "--export-archived-day" in sys.argv:
+        try:
+            key = sys.argv[sys.argv.index("--export-archived-day") + 1]
+            dt.date.fromisoformat(key)
+            log = json.loads(ACTIVITY_LOG_FILE.read_text(encoding="utf-8"))
+            stats = log.get("days", {}).get(key)
+            if stats is None:
+                stats = load_archived_day(log.get("archived_day_index", {})[key])
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            return 0
+        except (IndexError, KeyError, OSError, ValueError) as exc:
+            print(f"Giornata non disponibile: {exc}", file=sys.stderr)
+            return 1
     change_activity_requested = "--change-activity" in sys.argv
     if change_activity_requested and request_change_activity_from_running_instance():
         return 0
-    # --autostart è solo un marcatore per distinguere l'avvio di sessione nei log/launcher.
-    app = WorkBreakApp()
-    if change_activity_requested:
-        GLib.idle_add(app.request_activity_prompt)
-    app.run()
-    return 0
+    # Acquire before loading or replaying any persistent state.
+    try:
+        lock_fd = acquire_instance_lock()
+    except OSError as exc:
+        print(f"Impossibile acquisire il lock: {exc}", file=sys.stderr)
+        return 1
+    if lock_fd is None:
+        print("WorkBreak Guard è già in esecuzione.", file=sys.stderr)
+        return 0
+    try:
+        try:
+            recover_pending_restore()
+        except Exception as exc:
+            print(f"Ripristino interrotto: {exc}. Journal conservato.", file=sys.stderr)
+            return 1
+        app = WorkBreakApp()
+        if change_activity_requested:
+            GLib.idle_add(app.request_activity_prompt)
+        app.run()
+        if (not getattr(app, "_restored_data_pending_restart", False)
+                and not getattr(app, "_clean_shutdown", False)):
+            app._save_activity_log_sync_for_exit()
+            app._save_runtime_state_sync_for_exit()
+        # A restore restart is executed only after the old GTK loop stops.
+        if getattr(app, "_restart_requested", False):
+            app._release_sleep_inhibitor()
+            app._stop_slack_notification_monitor()
+            app._remove_pid_file()
+            os.set_inheritable(lock_fd, True)
+            env = dict(app._clean_subprocess_env(), WBG_RESTART_LOCK_FD=str(lock_fd))
+            try:
+                os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"], env)
+            except OSError as exc:
+                os.set_inheritable(lock_fd, False)
+                print(f"Riavvio non riuscito: {exc}. Ripristino conservato.", file=sys.stderr)
+                return 1
+        return 0
+    finally:
+        # Unregister callbacks that could otherwise write after lock release.
+        if "app" in locals():
+            atexit.unregister(app._save_runtime_state_sync_for_exit)
+            atexit.unregister(app._remove_pid_file)
+            app._remove_pid_file()
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
