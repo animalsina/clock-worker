@@ -92,6 +92,7 @@ CONFIG_FILE = CONFIG_DIR / "settings.json"
 ACTIVITY_LOG_FILE = CONFIG_DIR / "activity-log.json"
 RUNTIME_STATE_FILE = CONFIG_DIR / "runtime-state.json"
 RESTORE_SAFETY_DIR = CONFIG_DIR / "restore-safety"
+RESTORE_JOURNAL_FILE = CONFIG_DIR / "restore-pending.json"
 DEFAULT_LOCAL_BACKUP_DIR = CONFIG_DIR / "backups"
 GOOGLE_DRIVE_BACKUP_FILENAME = "workbreak-guard-backup.json"
 PID_FILE = CONFIG_DIR / "app.pid"
@@ -392,6 +393,33 @@ def write_private_json(path: Path, payload: object, *, compact: bool = True) -> 
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def apply_restore_journal(data: dict) -> None:
+    """Replay a prepared restore; leave the journal on any failure."""
+    if (not isinstance(data, dict)
+            or set(data) != {"settings.json", "activity-log.json", "runtime-state.json"}
+            or not isinstance(data["settings.json"], dict)
+            or not isinstance(data["activity-log.json"], dict)
+            or not isinstance(data["activity-log.json"].get("days"), dict)
+            or (data["runtime-state.json"] is not None
+                and not isinstance(data["runtime-state.json"], dict))):
+        raise ValueError("Journal di ripristino non valido")
+    write_private_json(CONFIG_FILE, data["settings.json"], compact=False)
+    write_private_json(ACTIVITY_LOG_FILE, data["activity-log.json"])
+    if data["runtime-state.json"] is None:
+        RUNTIME_STATE_FILE.unlink(missing_ok=True)
+    else:
+        write_private_json(RUNTIME_STATE_FILE, data["runtime-state.json"])
+    RESTORE_JOURNAL_FILE.unlink()
+
+
+def recover_pending_restore() -> bool:
+    if not RESTORE_JOURNAL_FILE.exists():
+        return False
+    data = json.loads(RESTORE_JOURNAL_FILE.read_text(encoding="utf-8"))
+    apply_restore_journal(data)
+    return True
 
 
 def elapsed_tick_budget(previous_mono: float, previous_wall: float,
@@ -4436,6 +4464,10 @@ class WorkBreakApp:
         self._tick_last_mono = time.monotonic()
         self._tick_last_wall = time.time()
         self._tick_remainder = 0.0
+        self._system_sleeping = False
+        self._sleep_bus = None
+        self._sleep_subscription = 0
+        Gio.bus_get(Gio.BusType.SYSTEM, None, self._connect_sleep_monitor)
         GLib.timeout_add_seconds(1, self.tick)
         GLib.timeout_add_seconds(1, self._schedule_slack_call_detection)
         GLib.timeout_add(250, self._ui_heartbeat)
@@ -7292,7 +7324,7 @@ except BaseException as exc:
 
     def _reserve_backup_slot(self) -> bool:
         with self._backup_state_lock:
-            if self._backup_busy:
+            if self._backup_busy or getattr(self, "_restored_data_pending_restart", False):
                 return False
             self._backup_busy = True
             return True
@@ -7694,6 +7726,16 @@ except BaseException as exc:
         return path
 
     def _apply_restored_backup(self, payload: dict) -> Path:
+        if self._restored_data_pending_restart or RESTORE_JOURNAL_FILE.exists():
+            raise RuntimeError("Riavvia prima di ripetere il ripristino")
+        if not self._reserve_backup_slot():
+            raise RuntimeError("Un backup è in corso. Riprova al termine.")
+        try:
+            return self._apply_restored_backup_reserved(payload)
+        finally:
+            self._release_backup_slot()
+
+    def _apply_restored_backup_reserved(self, payload: dict) -> Path:
         self._validate_backup_payload(payload)
         safety_path = self._write_local_restore_safety_backup()
         current = Settings.load()
@@ -7723,7 +7765,6 @@ except BaseException as exc:
         with self._runtime_write_lock:
             self._runtime_write_generation += 1
             self._runtime_write_pending = None
-        self._atomic_write_json(CONFIG_FILE, restored_settings)
         activity = data.get("activity-log.json")
         if activity is None:
             activity = {
@@ -7733,17 +7774,14 @@ except BaseException as exc:
                 "balance_enabled_from": dt.date.today().isoformat(),
                 "balance_settlements": {},
             }
-        self._atomic_write_json(ACTIVITY_LOG_FILE, activity)
-        runtime = data.get("runtime-state.json")
-        if runtime is None:
-            try:
-                RUNTIME_STATE_FILE.unlink(missing_ok=True)
-            except Exception:
-                pass
-        else:
-            self._atomic_write_json(RUNTIME_STATE_FILE, runtime)
-        self.activity_log = self._load_activity_log()
+        transaction = {"settings.json": restored_settings,
+                       "activity-log.json": activity,
+                       "runtime-state.json": data.get("runtime-state.json")}
+        write_private_json(RESTORE_JOURNAL_FILE, transaction)
+        # Freeze immediately: if interrupted, startup will replay the journal.
         self._restored_data_pending_restart = True
+        apply_restore_journal(transaction)
+        self.activity_log = self._load_activity_log()
         self._refresh_google_backup_settings_ui()
         return safety_path
 
@@ -9279,6 +9317,29 @@ except BaseException as exc:
         self.waiting_grace_choice = False
         self._show_stop_alert(immediate=True)
 
+    def _connect_sleep_monitor(self, _source, result) -> None:
+        try:
+            self._sleep_bus = Gio.bus_get_finish(result)
+            self._sleep_subscription = self._sleep_bus.signal_subscribe(
+                "org.freedesktop.login1", "org.freedesktop.login1.Manager",
+                "PrepareForSleep", "/org/freedesktop/login1", None,
+                Gio.DBusSignalFlags.NONE, self._on_prepare_for_sleep, None,
+            )
+        except Exception:
+            # Monotonic/wall gap detection remains the fallback.
+            self._sleep_bus = None
+
+    def _on_prepare_for_sleep(self, _connection, _sender, _path,
+                              _interface, _signal, parameters, _data=None) -> None:
+        sleeping, = parameters.unpack()
+        self._system_sleeping = bool(sleeping)
+        self._tick_last_mono = time.monotonic()
+        self._tick_last_wall = time.time()
+        self._tick_remainder = 0.0
+        if sleeping and not self._restored_data_pending_restart:
+            self._save_activity_log()
+            self._save_runtime_state(force=True)
+
     def tick(self) -> bool:
         current_mono = time.monotonic()
         current_wall = time.time()
@@ -9289,6 +9350,9 @@ except BaseException as exc:
         self._tick_last_mono = current_mono
         self._tick_last_wall = current_wall
         self._tick_remainder = remainder
+        if getattr(self, "_system_sleeping", False):
+            self._tick_remainder = 0.0
+            return True
         now = dt.datetime.fromtimestamp(current_wall)
         for index in range(steps):
             step_now = now - dt.timedelta(seconds=steps - index - 1)
@@ -10725,6 +10789,8 @@ except BaseException as exc:
         # os.fork() in un processo GTK già multithread può restare bloccato negli
         # handler at-fork di GLib/Python. Era la causa più probabile dei freeze
         # irreversibili che comparivano dopo alcuni cicli di salvataggio.
+        if getattr(self, "_restored_data_pending_restart", False):
+            return
         self.stats_save_counter = 0
         self._activity_save_generation += 1
         generation = self._activity_save_generation
@@ -12795,6 +12861,9 @@ except BaseException as exc:
 
     def quit(self) -> None:
         self._ui_watchdog_stop.set()
+        if self._sleep_bus is not None and self._sleep_subscription:
+            self._sleep_bus.signal_unsubscribe(self._sleep_subscription)
+            self._sleep_subscription = 0
         self._activity_save_generation += 1
         self._write_activity_generation(self._activity_save_generation)
         self._stop_slack_notification_monitor()
@@ -12856,6 +12925,11 @@ def main() -> int:
     if change_activity_requested and request_change_activity_from_running_instance():
         return 0
     # --autostart è solo un marcatore per distinguere l'avvio di sessione nei log/launcher.
+    try:
+        recover_pending_restore()
+    except Exception as exc:
+        print(f"Ripristino interrotto: {exc}. Journal conservato.", file=sys.stderr)
+        return 1
     app = WorkBreakApp()
     if change_activity_requested:
         GLib.idle_add(app.request_activity_prompt)
