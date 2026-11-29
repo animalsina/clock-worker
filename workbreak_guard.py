@@ -5363,6 +5363,11 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             return False
         # Un errore del backend audio non dimostra la fine della chiamata.
         if not detected and detail.startswith(("Rilevamento non riuscito:", "Rilevamento Slack non riuscito:")):
+            # An error cannot count as confirmed microphone absence. Restart the
+            # grace interval only when a subsequent valid negative arrives.
+            if getattr(self, "slack_call_end_missing_since", None) is not None:
+                self.slack_call_end_missing_since = None
+                self.slack_call_end_missing_wall_at = None
             return False
 
         was_present = self.slack_call_stream_present
@@ -9542,7 +9547,18 @@ except BaseException as exc:
     def _on_prepare_for_sleep(self, _connection, _sender, _path,
                               _interface, _signal, parameters, _data=None) -> None:
         sleeping, = parameters.unpack()
+        was_sleeping = getattr(self, "_system_sleeping", False)
         self._system_sleeping = bool(sleeping)
+        if sleeping and not was_sleeping:
+            self._sleep_started_wall = dt.datetime.now()
+        elif not sleeping and was_sleeping:
+            started = getattr(self, "_sleep_started_wall", None)
+            prompt_at = getattr(self, "call_presence_prompt_at", None)
+            if started is not None and prompt_at is not None:
+                self.call_presence_prompt_at = prompt_at + max(
+                    dt.timedelta(), dt.datetime.now() - started
+                )
+            self._sleep_started_wall = None
         self._slack_detection_generation = getattr(self, "_slack_detection_generation", 0) + 1
         self._slack_next_detection_monotonic = 0.0
         self._tick_last_mono = time.monotonic()
@@ -13175,6 +13191,7 @@ except BaseException as exc:
             self._finish_slack_call_tracking(ask_description=False)
         self._save_activity_log_sync_for_exit()
         self._save_runtime_state_sync_for_exit()
+        self._clean_shutdown = True
         self._remove_pid_file()
         Gtk.main_quit()
 
@@ -13262,7 +13279,8 @@ def main() -> int:
         if change_activity_requested:
             GLib.idle_add(app.request_activity_prompt)
         app.run()
-        if not getattr(app, "_restored_data_pending_restart", False):
+        if (not getattr(app, "_restored_data_pending_restart", False)
+                and not getattr(app, "_clean_shutdown", False)):
             app._save_activity_log_sync_for_exit()
             app._save_runtime_state_sync_for_exit()
         # A restore restart is executed only after the old GTK loop stops.
