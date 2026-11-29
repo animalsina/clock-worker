@@ -199,5 +199,43 @@ class AccountingAndRestoreTests(unittest.TestCase):
         self.assertEqual(app.slack_call_last_detection_detail, "current")
 
 
+
+class IntegrationRegressionTests(unittest.TestCase):
+    def test_work_and_pause_accounting_keep_project_totals(self):
+        day = dt.date(2026, 11, 27)
+        app = make_app(current_project="Project A")
+        app._touch_stats = lambda: None
+        app._record_work_seconds(day, 120)
+        app.current_project = "Project B"
+        app._record_work_seconds(day, 80)
+        app._record_break_seconds(day, 60, credited=True)
+        app._record_break_seconds(day, 30, credited=False)
+        stats = app.activity_log["days"][day.isoformat()]
+        self.assertEqual(stats["work_seconds"], 200)
+        self.assertEqual(stats["break_seconds"], 90)
+        self.assertEqual(stats["credited_break_seconds"], 60)
+        self.assertEqual({x["project"]: x["work_seconds"] for x in stats["activity_totals"]},
+                         {"Project A": 120, "Project B": 80})
+
+    def test_gio_helper_retains_previous_remote_backup(self):
+        import hashlib
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            remote = root / "remote.json"
+            source = root / "source.json"
+            previous = {"backup_format": "workbreak-guard-portable-json",
+                        "schema_version": 1, "data": {"settings.json": {}}}
+            remote.write_text(json.dumps(previous))
+            source.write_text(json.dumps({**previous, "created_at": "new"}))
+            with patch.dict(os.environ, {"HOME": folder}):
+                wg.WorkBreakApp._run_gio_transfer_helper("write", str(source), remote.as_uri())
+            key = hashlib.sha256(remote.as_uri().encode("utf-8")).hexdigest()
+            recovery = root / ".config" / "workbreak-guard" / "remote-recovery" / (key + ".json")
+            self.assertEqual(json.loads(recovery.read_text()), previous)
+            self.assertEqual(json.loads(remote.read_text())["created_at"], "new")
+            self.assertEqual(recovery.stat().st_mode & 0o777, 0o600)
+
+
 if __name__ == "__main__":
     unittest.main()
