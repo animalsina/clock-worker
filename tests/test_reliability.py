@@ -431,5 +431,30 @@ class TimerPhaseIntegrationTests(unittest.TestCase):
         self.assertEqual(app.return_overrun_seconds, 1)
 
 
+
+class LiveBackupTests(unittest.TestCase):
+    def test_snapshot_captures_live_data_and_is_independent(self):
+        from unittest.mock import Mock
+        app = make_app()
+        app.activity_log["days"]["2026-11-27"] = {"work_seconds": 123}
+        app._runtime_state_payload = Mock(return_value={"work_remaining": 17})
+        with patch.object(wg.Settings, "load", return_value=app.settings):
+            payload = app._build_live_backup_payload("manual")
+        app.activity_log["days"]["2026-11-27"]["work_seconds"] = 999
+        self.assertEqual(payload["data"]["activity-log.json"]["days"]["2026-11-27"]["work_seconds"], 123)
+        self.assertEqual(payload["data"]["runtime-state.json"]["work_remaining"], 17)
+
+    def test_metadata_from_old_destination_is_discarded(self):
+        from unittest.mock import Mock
+        original = wg.Settings(google_drive_backup_folder_uri="old", google_drive_backup_frequency="daily")
+        current = wg.Settings(google_drive_backup_folder_uri="new", google_drive_backup_frequency="daily")
+        app = make_app(_gtk_thread_id=threading.get_ident())
+        app._update_persisted_backup_settings = Mock()
+        with patch.object(wg.Settings, "load", return_value=current):
+            app._queue_backup_metadata(original, {"google_drive_backup_last_error": "stale",
+                                                  "local_backup_last_error": "local"})
+        app._update_persisted_backup_settings.assert_called_once_with(local_backup_last_error="local")
+
+
 if __name__ == "__main__":
     unittest.main()
