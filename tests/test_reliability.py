@@ -750,5 +750,46 @@ class DetailedArchiveTests(unittest.TestCase):
                     wg.archived_day_path("../settings")
 
 
+
+    def test_duplicate_portable_archive_day_is_rejected(self):
+        day = "2022-01-03"
+        activity = {"days": {day: {"work_seconds": 1}},
+                    "archived_days": {day: {"work_seconds": 2}}}
+        payload = {"backup_format": "workbreak-guard-portable-json",
+                   "schema_version": 1, "data": {"settings.json": {},
+                   "activity-log.json": activity, "runtime-state.json": None}}
+        with self.assertRaises(ValueError):
+            wg.WorkBreakApp._validate_backup_payload(payload)
+        with self.assertRaises(ValueError):
+            wg.materialize_activity_archive(activity)
+
+    def test_archive_backup_reads_one_day_at_a_time(self):
+        import io
+        from unittest.mock import Mock
+        app = make_app()
+        first = dt.date(2020, 1, 1)
+        index = {(first + dt.timedelta(days=i)).isoformat(): f"{i:064x}" for i in range(2000)}
+        app.activity_log["archived_day_index"] = index
+        snapshot = app._activity_log_snapshot()
+        self.assertEqual(len(snapshot["days"]), 0)
+        self.assertEqual(len(snapshot["archived_day_index"]), 2000)
+        # A bounded archive reader: each entry is emitted before the next read.
+        class CountingStream:
+            def __init__(self):
+                self.count = 0
+            def write(self, text):
+                self.count += len(text)
+        stream = CountingStream()
+        sizes = []
+        def load(digest):
+            sizes.append(stream.count)
+            return {"work_seconds": 10, "activities": [{"text": "task"}] * 100}
+        with patch.object(wg, "load_archived_day", side_effect=load):
+            wg.dump_portable_backup({"data": {"activity-log.json": snapshot}}, stream)
+        self.assertEqual(len(sizes), 2000)
+        self.assertTrue(all(a < b for a, b in zip(sizes, sizes[1:])))
+        self.assertEqual(len(app.activity_log["days"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
