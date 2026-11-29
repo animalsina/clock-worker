@@ -455,6 +455,49 @@ def portable_activity_log(log: dict) -> dict:
     return result
 
 
+def dump_portable_backup(payload: dict, handle) -> None:
+    """Stream archived days individually; do not hydrate the entire archive."""
+    data = payload["data"]
+    log = data["activity-log.json"]
+    index = log.get("archived_day_index", {})
+    if not index:
+        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        return
+    def dump(value):
+        json.dump(value, handle, ensure_ascii=False, separators=(",", ":"))
+    header = {key: value for key, value in payload.items() if key != "data"}
+    handle.write("{")
+    for key, value in header.items():
+        dump(key)
+        handle.write(":")
+        dump(value)
+        handle.write(",")
+    handle.write('"data":{')
+    for key, value in data.items():
+        if key == "activity-log.json":
+            continue
+        dump(key)
+        handle.write(":")
+        dump(value)
+        handle.write(",")
+    handle.write('"activity-log.json":{')
+    for key, value in log.items():
+        if key in ("archived_day_index", "archived_days"):
+            continue
+        dump(key)
+        handle.write(":")
+        dump(value)
+        handle.write(",")
+    handle.write('"archived_days":{')
+    for i, (key, digest) in enumerate(index.items()):
+        if i:
+            handle.write(",")
+        dump(key)
+        handle.write(":")
+        dump(load_archived_day(digest))
+    handle.write("}}}}")
+
+
 def materialize_activity_archive(log: dict) -> dict:
     """Convert portable archive contents to immutable local files before publishing."""
     result = dict(log)
@@ -7670,7 +7713,6 @@ except BaseException as exc:
             schedule_key = "" if manual else self._current_backup_schedule_key(
                 dt.datetime.fromisoformat(payload["created_at"]), settings
             )
-            payload["data"]["activity-log.json"] = portable_activity_log(payload["data"]["activity-log.json"])
             timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
             filename = f"workbreak-guard-backup-{timestamp}.json"
             with tempfile.NamedTemporaryFile(
@@ -7682,7 +7724,7 @@ except BaseException as exc:
                 temp_path = Path(handle.name)
                 # Compact portable JSON keeps the same schema and reduces disk,
                 # network traffic and peak memory from building a large string.
-                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                dump_portable_backup(payload, handle)
             now_text = dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
             if "local" in requested:
@@ -11222,8 +11264,19 @@ except BaseException as exc:
                     stats[key] = value
         return stats
 
+    def _history_day_keys(self) -> set[str]:
+        return set(self.activity_log.get("days", {})) | set(self.activity_log.get("archived_day_index", {}))
+
+    def _history_day_stats(self, day: dt.date) -> dict:
+        key = day.isoformat()
+        days = self.activity_log.get("days", {})
+        if key in days:
+            return days[key]
+        digest = self.activity_log.get("archived_day_index", {}).get(key)
+        return load_archived_day(digest) if digest is not None else {}
+
     def _daily_target_seconds_for(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         try:
             value = int(stats.get("daily_target_seconds", self.settings.daily_target_hours * 3600))
         except Exception:
@@ -11231,7 +11284,7 @@ except BaseException as exc:
         return max(0, value)
 
     def _weekly_target_seconds_for(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         default = self.settings.daily_target_hours * 3600 * len(self.settings.active_days)
         try:
             value = int(stats.get("weekly_target_seconds", default))
@@ -11240,7 +11293,7 @@ except BaseException as exc:
         return max(0, value)
 
     def _is_special_workday(self, day: dt.date, stats: Optional[dict] = None) -> bool:
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         if stats.get("day_closed") and day < dt.date.today() and "regular_target_at_close" in stats:
             return not bool(stats["regular_target_at_close"]) and int(stats.get("work_seconds", 0)) > 0
         if bool(stats.get("special_workday", False)):
@@ -11248,7 +11301,7 @@ except BaseException as exc:
         return bool(self._base_nonworking_reason(day)) and int(stats.get("work_seconds", 0)) > 0
 
     def _special_workday_label(self, day: dt.date, stats: Optional[dict] = None) -> str:
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         stored = str(stats.get("special_workday_label", "")).strip()
         if stored:
             return stored
@@ -11301,7 +11354,7 @@ except BaseException as exc:
         self, day: dt.date, stats: Optional[dict] = None
     ) -> int:
         """Quota ordinaria maturata: valore configurato per ogni blocco iniziato di 2 ore."""
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         work = max(0, int(stats.get("work_seconds", 0)))
         credit_per_block = 60 * clamp_int(
             stats.get("regular_pause_credit_minutes_snapshot", self.settings.regular_pause_credit_minutes), 0, 60
@@ -11319,7 +11372,7 @@ except BaseException as exc:
         self, day: dt.date, stats: Optional[dict] = None
     ) -> int:
         """Tetto giornaliero: quota ordinaria maturata + abbuono extra giornaliero."""
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         work = max(0, int(stats.get("work_seconds", 0)))
         if work <= 0:
             return 0
@@ -11332,7 +11385,7 @@ except BaseException as exc:
     def credited_break_for_day_seconds(
         self, day: dt.date, stats: Optional[dict] = None
     ) -> int:
-        stats = stats or self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = stats or self._history_day_stats(day)
         stored = max(0, int(stats.get("credited_break_seconds", 0)))
         # Legacy closed days lack the historical rate. Do not invent it or
         # silently recalculate the credit with today's settings.
@@ -11378,7 +11431,7 @@ except BaseException as exc:
 
     def daily_counted_seconds(self, day: dt.date) -> int:
         """Tempo utile per l'obiettivo: lavoro + sola pausa terminata entro il countdown."""
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         work = max(0, int(stats.get("work_seconds", 0)))
         credited_break = self.credited_break_for_day_seconds(day, stats)
         return work + credited_break
@@ -11569,7 +11622,7 @@ except BaseException as exc:
             self._save_activity_log()
 
     def day_has_regular_target(self, day: dt.date) -> bool:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if stats.get("day_closed") and day < dt.date.today() and "regular_target_at_close" in stats:
             return bool(stats["regular_target_at_close"])
         return day.weekday() in self.settings.active_days and self._base_nonworking_reason(day) is None
@@ -11614,14 +11667,14 @@ except BaseException as exc:
 
     def regular_day_extra_seconds(self, day: dt.date) -> int:
         """Lavoro effettivo oltre l'obiettivo della singola giornata ordinaria."""
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if self._is_special_workday(day, stats) or not self.day_has_regular_target(day):
             return 0
         work = max(0, int(stats.get("work_seconds", 0)))
         return max(0, work - self._daily_target_seconds_for(day))
 
     def special_day_extra_seconds(self, day: dt.date) -> int:
-        stats = self.activity_log.get("days", {}).get(day.isoformat(), {})
+        stats = self._history_day_stats(day)
         if not self._is_special_workday(day, stats):
             return 0
         return max(0, int(stats.get("work_seconds", 0)))
@@ -11631,7 +11684,7 @@ except BaseException as exc:
 
     def month_extra_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11642,7 +11695,7 @@ except BaseException as exc:
 
     def month_special_extra_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11653,7 +11706,7 @@ except BaseException as exc:
 
     def month_regular_extra_seconds(self, year: int, month: int) -> int:
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11665,7 +11718,7 @@ except BaseException as exc:
     def month_weekly_extra_seconds(self, year: int, month: int) -> int:
         """Compatibilità: totale mensile degli EXTRA oltre obiettivo giornaliero."""
         total = 0
-        for day_key in self.activity_log.get("days", {}):
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
             except Exception:
@@ -11685,7 +11738,8 @@ except BaseException as exc:
         total_extra = self.total_extra_for_day_seconds(day)
         if total_extra <= 0:
             return []
-        self._normalize_extra_allocations_for_day(day)
+        if day.isoformat() in self.activity_log.get("days", {}):
+            self._normalize_extra_allocations_for_day(day)
         rows = self._activity_totals_for(day, include_unclassified=True)
         result = []
         for item in rows:
@@ -12552,16 +12606,7 @@ except BaseException as exc:
         return "\n".join(lines)
 
     def build_day_markdown(self, day: dt.date) -> str:
-        stats = self.activity_log.get("days", {}).get(
-            day.isoformat(),
-            {
-                "work_seconds": 0,
-                "break_seconds": 0,
-                "credited_break_seconds": 0,
-                "overtime_seconds": 0,
-                "activity_totals": [],
-            },
-        )
+        stats = self._history_day_stats(day)
         rows = self._activity_totals_for(day, include_unclassified=True)
         extra_rows = self.extra_activity_rows_for_day(day)
         lines = [f"# {format_italian_markdown_date(day)}", "", "## Lavori", ""]
@@ -12709,14 +12754,15 @@ except BaseException as exc:
         special_total = 0
         regular_total = 0
         rows: list[tuple[dt.date, int, int, int]] = []
-        for day_key, stats in self.activity_log.get("days", {}).items():
-            if not isinstance(stats, dict):
-                continue
+        for day_key in self._history_day_keys():
             try:
                 day = dt.date.fromisoformat(day_key)
-            except Exception:
+            except ValueError:
                 continue
             if day.year != year or day.month != month:
+                continue
+            stats = self._history_day_stats(day)
+            if not isinstance(stats, dict):
                 continue
             overtime = max(0, int(stats.get("overtime_seconds", 0)))
             regular_extra = self.regular_day_extra_seconds(day)
@@ -12814,7 +12860,7 @@ except BaseException as exc:
         return [name for _last_used, name in values]
 
     def _activity_totals_for(self, day: dt.date, include_unclassified: bool = False) -> list[dict]:
-        stats = self.activity_log.get("days", {}).get(day.isoformat())
+        stats = self._history_day_stats(day)
         if not isinstance(stats, dict):
             return []
         rows = []
