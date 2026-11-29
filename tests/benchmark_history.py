@@ -56,5 +56,50 @@ def main():
     print(json.dumps(results, indent=2))
 
 
+
+def measure_archive_streaming():
+    """Compare real disk archive streaming to eager hydration on one runner."""
+    import tracemalloc
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        with patch.object(wg, "CONFIG_DIR", root):
+            first = dt.date(2020, 1, 1)
+            index = {}
+            for i in range(200):
+                key = (first + dt.timedelta(days=i)).isoformat()
+                stats = {"work_seconds": 28800, "day_closed": True,
+                         "activities": [{"text": f"Task {n}", "project": f"P{i % 10}",
+                                         "time": key} for n in range(100)]}
+                index[key] = wg.store_archived_day(stats)
+            payload = {"data": {"activity-log.json": {"days": {}, "archived_day_index": index}}}
+            path = root / "stream.json"
+            def peak(fn):
+                tracemalloc.start()
+                start = time.perf_counter()
+                try:
+                    fn()
+                    return {"ms": round((time.perf_counter() - start) * 1000, 3),
+                            "peak_python_bytes": tracemalloc.get_traced_memory()[1]}
+                finally:
+                    tracemalloc.stop()
+            def stream():
+                with path.open("w") as handle:
+                    wg.dump_portable_backup(payload, handle)
+            eager_path = root / "eager.json"
+            def eager():
+                materialized = {"data": {"activity-log.json": {"days": {},
+                    "archived_days": {key: wg.load_archived_day(digest) for key, digest in index.items()}}}}
+                with eager_path.open("w") as handle:
+                    json.dump(materialized, handle, ensure_ascii=False, separators=(",", ":"))
+            streamed = peak(stream)
+            hydrated = peak(eager)
+            assert json.loads(path.read_text()) == json.loads(eager_path.read_text())
+            print("ARCHIVE_BENCHMARK " + json.dumps({
+                "days": len(index), "events": 20000, "backup_bytes": path.stat().st_size,
+                "streamed": streamed, "eager_reference": hydrated}, sort_keys=True))
+
+
 if __name__ == "__main__":
     main()
+    measure_archive_streaming()
