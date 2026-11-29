@@ -46,3 +46,4 @@ jobs:
           test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
           /usr/bin/python3 -m unittest discover -s tests -p 'test_gtk_smoke.py' -v
           /usr/bin/python3 tests/profile_desktop.py
+          /usr/bin/python3 tests/integration_restart.py

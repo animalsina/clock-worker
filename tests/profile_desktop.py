@@ -100,15 +100,15 @@ def main():
         return False
 
     wg.GLib.timeout_add_seconds(30, start_active)
-    wg.GLib.timeout_add_seconds(45, backup)
-    wg.GLib.timeout_add_seconds(80, backup)
+    for second in (45, 75, 105, 135, 165, 195):
+        wg.GLib.timeout_add_seconds(second, backup)
     wg.GLib.timeout_add_seconds(10, sample_rss)
-    wg.GLib.timeout_add_seconds(105, finish)
+    wg.GLib.timeout_add_seconds(210, finish)
     app.run()
-    assert 70 <= results["recorded_work_seconds"] <= 80, results
-    assert results["backup_results"] == [True, True], results
+    assert 175 <= results["recorded_work_seconds"] <= 185, results
+    assert results["backup_results"] == [True] * 6, results
     files = sorted(backup_dir.glob("*.json"))
-    assert len(files) == 2, files
+    assert len(files) == 6, files
     for path in files:
         payload = app._validate_backup_payload(json.loads(path.read_text()))
         assert len(payload["data"]["activity-log.json"]["days"]) >= 365
