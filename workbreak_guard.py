@@ -4511,8 +4511,8 @@ class WorkBreakApp:
         self._ensure_slack_notification_monitor()
         GLib.idle_add(self._show_pending_summary_if_needed)
         GLib.idle_add(self.show_pending_call_reports)
-        signal.signal(signal.SIGINT, lambda *_: self.quit())
-        signal.signal(signal.SIGTERM, lambda *_: self.quit())
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, self._handle_termination_signal)
         if hasattr(signal, "SIGUSR1"):
             signal.signal(signal.SIGUSR1, self._handle_change_activity_signal)
         self._write_pid_file()
@@ -4532,6 +4532,10 @@ class WorkBreakApp:
                 PID_FILE.unlink()
         except Exception:
             pass
+
+    def _handle_termination_signal(self) -> bool:
+        self.quit()
+        return False
 
     def _handle_change_activity_signal(self, *_args) -> None:
         # I signal Python possono arrivare fuori dal ciclo GTK: rimandiamo l'apertura
@@ -13279,11 +13283,6 @@ def main() -> int:
             print(f"Ripristino interrotto: {exc}. Journal conservato.", file=sys.stderr)
             return 1
         app = WorkBreakApp()
-        def terminate():
-            app.quit()
-            return False
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, terminate)
         if change_activity_requested:
             GLib.idle_add(app.request_activity_prompt)
         app.run()
