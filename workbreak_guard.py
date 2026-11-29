@@ -41,6 +41,7 @@ from __future__ import annotations
 import datetime as dt
 import atexit
 import copy
+import fcntl
 import html
 import json
 import math
@@ -96,6 +97,7 @@ RESTORE_JOURNAL_FILE = CONFIG_DIR / "restore-pending.json"
 DEFAULT_LOCAL_BACKUP_DIR = CONFIG_DIR / "backups"
 GOOGLE_DRIVE_BACKUP_FILENAME = "workbreak-guard-backup.json"
 PID_FILE = CONFIG_DIR / "app.pid"
+INSTANCE_LOCK_FILE = CONFIG_DIR / "instance.lock"
 UI_FREEZE_LOG_FILE = CONFIG_DIR / "ui-freeze.log"
 AUTOSTART_DIR = Path.home() / ".config" / "autostart"
 AUTOSTART_FILE = AUTOSTART_DIR / f"{APP_ID}.desktop"
@@ -7931,23 +7933,8 @@ except BaseException as exc:
         return safety_path
 
     def _restart_after_restore(self) -> None:
-        try:
-            self._remove_pid_file()
-            subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                env=self._clean_subprocess_env(),
-            )
-        except Exception as exc:
-            self._show_backup_message(
-                self.settings_window,
-                "Riavvio non riuscito",
-                f"Chiudi e riapri manualmente WorkBreak Guard: {exc}",
-                error=True,
-            )
-            return
+        self._restart_requested = True
+        self._ui_watchdog_stop.set()
         Gtk.main_quit()
 
     def _restore_from_gio_source(
@@ -11067,8 +11054,10 @@ except BaseException as exc:
         if getattr(self, "_restored_data_pending_restart", False):
             return
         self._prune_activity_log_for_save()
-        self._activity_save_generation += 1
-        generation = self._activity_save_generation
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            generation = self._activity_save_generation
+            self._activity_save_pending_payload = None
         self._write_activity_generation(generation)
         try:
             self._write_json_atomic_file(
@@ -13168,7 +13157,9 @@ except BaseException as exc:
             self._remove_pid_file()
             Gtk.main_quit()
             return
-        self._activity_save_generation += 1
+        with self._activity_save_lock:
+            self._activity_save_generation += 1
+            self._activity_save_pending_payload = None
         self._write_activity_generation(self._activity_save_generation)
         self._stop_slack_notification_monitor()
         for dialog in list(self._message_dialogs):
@@ -13190,6 +13181,21 @@ except BaseException as exc:
     def run(self) -> None:
         Gtk.main()
 
+def acquire_instance_lock() -> Optional[int]:
+    """Hold one advisory lock per configuration directory for the process lifetime."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(INSTANCE_LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def request_change_activity_from_running_instance() -> bool:
     if not hasattr(signal, "SIGUSR1"):
         return False
@@ -13206,10 +13212,7 @@ def request_change_activity_from_running_instance() -> bool:
         os.kill(pid, signal.SIGUSR1)
         return True
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError, OSError):
-        try:
-            PID_FILE.unlink()
-        except Exception:
-            pass
+        # Only the owning process removes its PID file; a startup may be concurrent.
         return False
 
 
@@ -13228,17 +13231,38 @@ def main() -> int:
     change_activity_requested = "--change-activity" in sys.argv
     if change_activity_requested and request_change_activity_from_running_instance():
         return 0
-    # --autostart è solo un marcatore per distinguere l'avvio di sessione nei log/launcher.
+    # Acquire before loading or replaying any persistent state.
     try:
-        recover_pending_restore()
-    except Exception as exc:
-        print(f"Ripristino interrotto: {exc}. Journal conservato.", file=sys.stderr)
+        lock_fd = acquire_instance_lock()
+    except OSError as exc:
+        print(f"Impossibile acquisire il lock: {exc}", file=sys.stderr)
         return 1
-    app = WorkBreakApp()
-    if change_activity_requested:
-        GLib.idle_add(app.request_activity_prompt)
-    app.run()
-    return 0
+    if lock_fd is None:
+        print("WorkBreak Guard è già in esecuzione.", file=sys.stderr)
+        return 0
+    try:
+        try:
+            recover_pending_restore()
+        except Exception as exc:
+            print(f"Ripristino interrotto: {exc}. Journal conservato.", file=sys.stderr)
+            return 1
+        app = WorkBreakApp()
+        if change_activity_requested:
+            GLib.idle_add(app.request_activity_prompt)
+        app.run()
+        # A restore restart is executed only after the old GTK loop stops.
+        if getattr(app, "_restart_requested", False):
+            app._release_sleep_inhibitor()
+            app._stop_slack_notification_monitor()
+            app._remove_pid_file()
+            os.execv(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"])
+        return 0
+    finally:
+        # Unregister callbacks that could otherwise write after lock release.
+        if "app" in locals():
+            atexit.unregister(app._save_runtime_state_sync_for_exit)
+            atexit.unregister(app._remove_pid_file)
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
