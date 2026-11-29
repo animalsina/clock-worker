@@ -5363,11 +5363,10 @@ print("0\tRilevamento non riuscito: " + "; ".join(errors))
             return False
         # Un errore del backend audio non dimostra la fine della chiamata.
         if not detected and detail.startswith(("Rilevamento non riuscito:", "Rilevamento Slack non riuscito:")):
-            # An error cannot count as confirmed microphone absence. Restart the
-            # grace interval only when a subsequent valid negative arrives.
+            # Keep accounting frozen after confirmed absence; an error must
+            # neither close the call nor resume recording unconfirmed work.
             if getattr(self, "slack_call_end_missing_since", None) is not None:
-                self.slack_call_end_missing_since = None
-                self.slack_call_end_missing_wall_at = None
+                self.slack_call_end_missing_since = time.monotonic()
             return False
 
         was_present = self.slack_call_stream_present
@@ -13163,13 +13162,16 @@ except BaseException as exc:
                 pass
 
     def quit(self) -> None:
+        if getattr(self, "_quitting", False):
+            return
+        self._quitting = True
         self._ui_watchdog_stop.set()
-        self._release_sleep_inhibitor()
         if self._sleep_bus is not None and self._sleep_subscription:
             self._sleep_bus.signal_unsubscribe(self._sleep_subscription)
             self._sleep_subscription = 0
         if self._restored_data_pending_restart:
             self._stop_slack_notification_monitor()
+            self._release_sleep_inhibitor()
             self._remove_pid_file()
             Gtk.main_quit()
             return
@@ -13192,6 +13194,7 @@ except BaseException as exc:
         self._save_activity_log_sync_for_exit()
         self._save_runtime_state_sync_for_exit()
         self._clean_shutdown = True
+        self._release_sleep_inhibitor()
         self._remove_pid_file()
         Gtk.main_quit()
 
@@ -13276,6 +13279,11 @@ def main() -> int:
             print(f"Ripristino interrotto: {exc}. Journal conservato.", file=sys.stderr)
             return 1
         app = WorkBreakApp()
+        def terminate():
+            app.quit()
+            return False
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, terminate)
         if change_activity_requested:
             GLib.idle_add(app.request_activity_prompt)
         app.run()
@@ -13289,7 +13297,7 @@ def main() -> int:
             app._stop_slack_notification_monitor()
             app._remove_pid_file()
             os.set_inheritable(lock_fd, True)
-            env = dict(os.environ, WBG_RESTART_LOCK_FD=str(lock_fd))
+            env = dict(app._clean_subprocess_env(), WBG_RESTART_LOCK_FD=str(lock_fd))
             try:
                 os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), "--autostart"], env)
             except OSError as exc:
@@ -13302,6 +13310,7 @@ def main() -> int:
         if "app" in locals():
             atexit.unregister(app._save_runtime_state_sync_for_exit)
             atexit.unregister(app._remove_pid_file)
+            app._remove_pid_file()
         os.close(lock_fd)
 
 
